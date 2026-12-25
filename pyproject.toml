@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "remmap-ci-audit"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency offline security auditor for GitHub Actions, GitLab CI, and CircleCI workflows with SARIF, GitHub Action, and MCP server."
 readme = "README.md"
 license = { text = "MIT" }

@@ -34,10 +34,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_audit.add_argument(
         "--format",
-        choices=["text", "json", "markdown", "sarif"],
+        choices=["text", "json", "markdown", "sarif", "asff"],
         default="text",
         help="Output format (default: text).",
     )
+    p_audit.add_argument("--aws-account-id", default="000000000000", help="AWS account ID for --format asff.")
+    p_audit.add_argument("--aws-region", default="us-east-1", help="AWS region for --format asff.")
     p_audit.add_argument("--output", "-o", default="", help="Write report to file instead of stdout.")
     p_audit.add_argument(
         "--fail-on",
@@ -86,7 +88,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.write_baseline:
             save_baseline(args.write_baseline, res["findings"])
 
-        rendered = render_report(res, args.format)
+        rendered = render_report(res, args.format, aws_account_id=args.aws_account_id, aws_region=args.aws_region)
         if args.output:
             Path(args.output).write_text(rendered, encoding="utf-8")
         else:

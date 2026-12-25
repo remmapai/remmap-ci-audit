@@ -44,3 +44,13 @@ remmap-ci-audit --mcp
 ## License
 
 MIT — see [LICENSE](LICENSE). Built by [RemMap](https://remmap.com/tools).
+
+
+## AWS Security Hub (ASFF)
+
+Emit AWS Security Finding Format (`ASFF 2018-10-08`) JSON directly at $0 and import findings into AWS Security Hub:
+
+```bash
+remmap-ci-audit audit .github/workflows --format asff --aws-account-id 123456789012 --aws-region us-east-1 --output ci-findings.asff.json
+aws securityhub batch-import-findings --findings file://<(jq '.Findings' ci-findings.asff.json)
+```

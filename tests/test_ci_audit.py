@@ -11,7 +11,7 @@ from pathlib import Path
 from remmap_ci_audit.cli import main
 from remmap_ci_audit.engine import audit_content, audit_paths, save_baseline
 from remmap_ci_audit.mcp_server import handle_message, serve_stdio
-from remmap_ci_audit.report import format_json, format_markdown, format_sarif, format_text
+from remmap_ci_audit.report import format_asff, format_json, format_markdown, format_sarif, format_text, render_report
 from remmap_ci_audit.rules import RULES_LIST
 
 SHA40 = "b4ffde65f46336ab88eb53be808477a3936bae11"
@@ -264,6 +264,19 @@ class TestFeaturesAndIntegrations(unittest.TestCase):
         found = {f["rule_id"] for f in body["findings"]}
         self.assertIn("CI004", found)
         self.assertIn("CI009", found)
+
+
+    def test_asff_output(self) -> None:
+        res = audit_paths([str(Path(__file__).resolve().parent.parent / "examples" / "github" / "vulnerable.yml")])
+        raw = render_report(res, "asff", aws_account_id="123456789012", aws_region="us-west-2")
+        doc = json.loads(raw)
+        self.assertIn("Findings", doc)
+        self.assertGreaterEqual(len(doc["Findings"]), 1)
+        f0 = doc["Findings"][0]
+        self.assertEqual(f0["SchemaVersion"], "2018-10-08")
+        self.assertEqual(f0["AwsAccountId"], "123456789012")
+        self.assertIn("us-west-2", f0["ProductArn"])
+        self.assertEqual(f0["RecordState"], "ACTIVE")
 
 
 if __name__ == "__main__":

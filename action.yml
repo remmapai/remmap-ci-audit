@@ -1,5 +1,5 @@
 name: "RemMap CI Audit"
-description: "Audit GitHub Actions, GitLab CI, and CircleCI workflows offline for supply-chain and security risks with SARIF 2.1.0 output."
+description: "Audit GitHub Actions, GitLab CI, and CircleCI workflows offline for supply-chain and security risks with SARIF/ASFF."
 author: "RemMap"
 branding:
   icon: "shield"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as _dt
+import hashlib
 import json
 from typing import Any, Dict, List
 
@@ -153,11 +155,98 @@ def format_sarif(result: Dict[str, Any]) -> str:
     return json.dumps(doc, indent=2) + "\n"
 
 
-def render_report(result: Dict[str, Any], fmt: str) -> str:
+
+
+ASFF_SEVERITY = {
+    "error": ("HIGH", 70),
+    "warning": ("MEDIUM", 40),
+    "info": ("LOW", 20),
+}
+
+
+def format_asff(
+    result: Dict[str, Any],
+    *,
+    aws_account_id: str = "000000000000",
+    aws_region: str = "us-east-1",
+) -> str:
+    """Format findings as AWS Security Finding Format (ASFF 2018-10-08) JSON."""
+    findings: List[Finding] = result["findings"]
+    now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    product_arn = f"arn:aws:securityhub:{aws_region}:{aws_account_id}:product/{aws_account_id}/default"
+    asff_findings = []
+    for f in findings:
+        rule = RULES.get(f.rule_id)
+        label, normalized = ASFF_SEVERITY.get(f.severity, ("MEDIUM", 40))
+        loc = f"{f.file}:{f.line}"
+        digest = hashlib.sha256(f"{f.rule_id}|{loc}|{f.message}".encode("utf-8")).hexdigest()[:32]
+        asff_findings.append(
+            {
+                "SchemaVersion": "2018-10-08",
+                "Id": f"remmap-ci-audit/{f.rule_id}/{digest}",
+                "ProductArn": product_arn,
+                "GeneratorId": f"remmap-ci-audit/{f.rule_id}",
+                "AwsAccountId": aws_account_id,
+                "Types": ["Software and Configuration Checks/Industry and Regulatory Standards/RemMap CI Security"],
+                "FirstObservedAt": now,
+                "LastObservedAt": now,
+                "CreatedAt": now,
+                "UpdatedAt": now,
+                "Severity": {
+                    "Label": label,
+                    "Normalized": normalized,
+                    "Original": f.severity,
+                },
+                "Title": f"{f.rule_id}: {rule.title if rule else 'CI workflow security finding'}",
+                "Description": f.message,
+                "Remediation": {
+                    "Recommendation": {
+                        "Text": f.remediation or (rule.remediation if rule else "Review and harden the CI workflow."),
+                        "Url": "https://github.com/remmapai/remmap-ci-audit",
+                    }
+                },
+                "ProductFields": {
+                    "remmap/tool": "remmap-ci-audit",
+                    "remmap/version": __version__,
+                    "remmap/platform": f.platform,
+                    "remmap/cwe": rule.cwe if rule else "",
+                },
+                "Resources": [
+                    {
+                        "Type": "Other",
+                        "Id": loc,
+                        "Region": aws_region,
+                        "Details": {
+                            "Other": {
+                                "file": f.file,
+                                "line": str(f.line),
+                                "platform": f.platform,
+                                "ruleId": f.rule_id,
+                            }
+                        },
+                    }
+                ],
+                "Compliance": {"Status": "FAILED"},
+                "Workflow": {"Status": "NEW"},
+                "RecordState": "ACTIVE",
+            }
+        )
+    return json.dumps({"Findings": asff_findings}, indent=2) + chr(10)
+
+
+def render_report(
+    result: Dict[str, Any],
+    fmt: str,
+    *,
+    aws_account_id: str = "000000000000",
+    aws_region: str = "us-east-1",
+) -> str:
     if fmt == "json":
         return format_json(result)
     if fmt == "markdown":
         return format_markdown(result)
     if fmt == "sarif":
         return format_sarif(result)
+    if fmt == "asff":
+        return format_asff(result, aws_account_id=aws_account_id, aws_region=aws_region)
     return format_text(result)
