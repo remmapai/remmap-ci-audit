@@ -1,0 +1,39 @@
+name: "RemMap CI Audit"
+description: "Audit GitHub Actions, GitLab CI, and CircleCI workflows offline for supply-chain and security risks with SARIF 2.1.0 output."
+author: "RemMap"
+branding:
+  icon: "shield"
+  color: "blue"
+inputs:
+  path:
+    description: "Workflow file or directory to audit (e.g. .github/workflows or .)"
+    required: false
+    default: "."
+  platform:
+    description: "CI platform: auto, github, gitlab, circleci"
+    required: false
+    default: "auto"
+  fail-on:
+    description: "Minimum severity to fail CI: error, warning, info, none"
+    required: false
+    default: "error"
+  baseline:
+    description: "Optional baseline JSON file path to suppress known findings"
+    required: false
+    default: ""
+  sarif-file:
+    description: "Optional path to write SARIF 2.1.0 report"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - name: Run remmap-ci-audit
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_PLATFORM: ${{ inputs.platform }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: bash "${GITHUB_ACTION_PATH}/scripts/action-run.sh"

@@ -1,0 +1,98 @@
+"""Command-line interface for remmap-ci-audit."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Optional, Sequence
+
+from . import __version__
+from .engine import audit_paths, save_baseline
+from .mcp_server import serve_stdio
+from .report import compute_exit_code, render_report
+from .rules import RULES_LIST
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="remmap-ci-audit",
+        description="Zero-dependency offline security auditor for GitHub Actions, GitLab CI, and CircleCI workflows.",
+    )
+    parser.add_argument("--version", action="version", version=f"remmap-ci-audit {__version__}")
+    parser.add_argument("--mcp", action="store_true", help="Start offline read-only stdio MCP server.")
+
+    sub = parser.add_subparsers(dest="command")
+
+    p_audit = sub.add_parser("audit", help="Audit workflow files or directories.")
+    p_audit.add_argument("paths", nargs="+", help="Workflow file(s) or directory path(s).")
+    p_audit.add_argument(
+        "--platform",
+        choices=["auto", "github", "gitlab", "circleci"],
+        default="auto",
+        help="Force CI platform or auto-detect (default: auto).",
+    )
+    p_audit.add_argument(
+        "--format",
+        choices=["text", "json", "markdown", "sarif"],
+        default="text",
+        help="Output format (default: text).",
+    )
+    p_audit.add_argument("--output", "-o", default="", help="Write report to file instead of stdout.")
+    p_audit.add_argument(
+        "--fail-on",
+        choices=["error", "warning", "info", "none", "never"],
+        default="error",
+        help="Minimum severity that causes a non-zero exit code (default: error).",
+    )
+    p_audit.add_argument("--baseline", default="", help="Baseline JSON file of known finding fingerprints to suppress.")
+    p_audit.add_argument("--write-baseline", default="", help="Write current finding fingerprints to a baseline JSON file.")
+    p_audit.add_argument(
+        "--ignore-rule",
+        action="append",
+        default=[],
+        help="Rule ID to ignore (can be specified multiple times).",
+    )
+
+    sub.add_parser("list-rules", help="List all 24 CI/CD security rules.")
+    sub.add_parser("mcp-server", help="Start offline read-only stdio MCP server (JSON-RPC 2.0).")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.mcp or args.command == "mcp-server":
+        return serve_stdio()
+
+    if args.command == "list-rules":
+        for r in RULES_LIST:
+            print(f"{r.id} [{r.severity.upper():7s}] ({r.platform:8s}) {r.title} ({r.cwe})")
+        return 0
+
+    if args.command == "audit":
+        try:
+            res = audit_paths(
+                args.paths,
+                platform=args.platform,
+                baseline_path=args.baseline or None,
+                ignore_rules=set(args.ignore_rule or []),
+            )
+        except FileNotFoundError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        if args.write_baseline:
+            save_baseline(args.write_baseline, res["findings"])
+
+        rendered = render_report(res, args.format)
+        if args.output:
+            Path(args.output).write_text(rendered, encoding="utf-8")
+        else:
+            sys.stdout.write(rendered)
+
+        return compute_exit_code(res["findings"], args.fail_on)
+
+    parser.print_help()
+    return 0

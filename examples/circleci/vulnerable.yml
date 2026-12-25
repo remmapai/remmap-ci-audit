@@ -1,0 +1,18 @@
+version: 2.1
+orbs:
+  node: circleci/node@volatile
+jobs:
+  build:
+    docker:
+      - image: cimg/python:latest
+    steps:
+      - checkout
+      - add_ssh_keys
+      - run:
+          name: Unsafe eval
+          command: eval "echo $CIRCLE_BRANCH"
+workflows:
+  main:
+    jobs:
+      - build:
+          context: org-secrets

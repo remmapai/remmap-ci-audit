@@ -1,0 +1,20 @@
+version: 2.1
+orbs:
+  node: circleci/node@5.2.0
+jobs:
+  build:
+    docker:
+      - image: cimg/python:3.12.8
+    steps:
+      - checkout
+      - run:
+          name: Run tests
+          command: python -m unittest
+workflows:
+  release:
+    jobs:
+      - build:
+          context: prod-deploy
+          filters:
+            branches:
+              only: main

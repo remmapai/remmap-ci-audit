@@ -1,0 +1,21 @@
+name: Hardened CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: python:3.12-slim@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+        with:
+          persist-credentials: false
+      - name: Safe PR title inspection via env
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          printf "%s\n" "$PR_TITLE"

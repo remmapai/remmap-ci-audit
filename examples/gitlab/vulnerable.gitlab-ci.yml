@@ -1,0 +1,26 @@
+include:
+  - remote: http://example.invalid/ci/main/base.yml
+stages:
+  - test
+  - security
+  - deploy
+image: python:latest
+build_image:
+  services:
+    - docker:dind
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - echo "$CI_JOB_TOKEN"
+security_sast:
+  stage: security
+  allow_failure: true
+  script:
+    - echo "scanning"
+deploy_prod:
+  stage: deploy
+  script:
+    - echo "deploying"
+  artifacts:
+    paths:
+      - .env
