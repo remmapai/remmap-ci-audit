@@ -1,0 +1,28 @@
+trigger:
+  branches:
+    include:
+      - main
+pr:
+  branches:
+    include:
+      - main
+  makeSecretsAvailableToBuildsOfForks: false
+resources:
+  repositories:
+    - repository: templates
+      type: git
+      name: org/ci-templates
+      ref: refs/tags/v1.4.0
+pool:
+  vmImage: ubuntu-latest
+container: python:3.12.8-slim
+steps:
+  - checkout: self
+    persistCredentials: false
+  - task: UsePythonVersion@1
+    inputs:
+      versionSpec: "3.12"
+  - bash: |
+      printf "%s\n" "$BRANCH_NAME"
+    env:
+      BRANCH_NAME: $(Build.SourceBranchName)

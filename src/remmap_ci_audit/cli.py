@@ -9,6 +9,7 @@ from typing import Optional, Sequence
 
 from . import __version__
 from .engine import audit_paths, save_baseline
+from .fixer import generate_unified_diff
 from .mcp_server import serve_stdio
 from .report import compute_exit_code, render_report
 from .rules import RULES_LIST
@@ -17,7 +18,10 @@ from .rules import RULES_LIST
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="remmap-ci-audit",
-        description="Zero-dependency offline security auditor for GitHub Actions, GitLab CI, and CircleCI workflows.",
+        description=(
+            "Zero-dependency offline security auditor for GitHub Actions, GitLab CI, "
+            "CircleCI, Azure Pipelines, and Bitbucket Pipelines workflows."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"remmap-ci-audit {__version__}")
     parser.add_argument("--mcp", action="store_true", help="Start offline read-only stdio MCP server.")
@@ -28,7 +32,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("paths", nargs="+", help="Workflow file(s) or directory path(s).")
     p_audit.add_argument(
         "--platform",
-        choices=["auto", "github", "gitlab", "circleci"],
+        choices=["auto", "github", "gitlab", "circleci", "azure", "bitbucket"],
         default="auto",
         help="Force CI platform or auto-detect (default: auto).",
     )
@@ -55,8 +59,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Rule ID to ignore (can be specified multiple times).",
     )
+    p_audit.add_argument(
+        "--changed-since",
+        default="",
+        metavar="GIT_REF",
+        help="Only audit workflow files added or modified since GIT_REF (PR diff mode).",
+    )
+    p_audit.add_argument(
+        "--fix",
+        action="store_true",
+        help="Output a unified diff of deterministic security fixes without modifying files.",
+    )
+    p_audit.add_argument(
+        "--fix-apply",
+        action="store_true",
+        help="Apply deterministic security fixes in-place and output the unified diff.",
+    )
 
-    sub.add_parser("list-rules", help="List all 24 CI/CD security rules.")
+    sub.add_parser("list-rules", help=f"List all {len(RULES_LIST)} CI/CD security rules.")
     sub.add_parser("mcp-server", help="Start offline read-only stdio MCP server (JSON-RPC 2.0).")
     return parser
 
@@ -70,7 +90,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "list-rules":
         for r in RULES_LIST:
-            print(f"{r.id} [{r.severity.upper():7s}] ({r.platform:8s}) {r.title} ({r.cwe})")
+            print(f"{r.id} [{r.severity.upper():7s}] ({r.platform:9s}) {r.title} ({r.cwe})")
         return 0
 
     if args.command == "audit":
@@ -80,13 +100,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 platform=args.platform,
                 baseline_path=args.baseline or None,
                 ignore_rules=set(args.ignore_rule or []),
+                changed_since=args.changed_since or None,
             )
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, RuntimeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
         if args.write_baseline:
             save_baseline(args.write_baseline, res["findings"])
+
+        if args.fix or args.fix_apply:
+            diff_text, changed_count = generate_unified_diff(res["findings"], apply=bool(args.fix_apply))
+            if args.output:
+                Path(args.output).write_text(diff_text, encoding="utf-8")
+            else:
+                if diff_text:
+                    sys.stdout.write(diff_text)
+                else:
+                    sys.stdout.write("No deterministic auto-fixes available.\n")
+            if args.fix_apply:
+                print(f"Applied deterministic fixes to {changed_count} file(s).", file=sys.stderr)
+            return 0
 
         rendered = render_report(res, args.format, aws_account_id=args.aws_account_id, aws_region=args.aws_region)
         if args.output:

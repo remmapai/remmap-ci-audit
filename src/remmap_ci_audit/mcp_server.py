@@ -17,13 +17,13 @@ SUPPORTED_PROTOCOLS = {"2025-03-26", "2024-11-05"}
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "audit_workflow",
-        "description": "Audit raw GitHub Actions, GitLab CI, or CircleCI YAML content offline and return structured security findings.",
+        "description": "Audit raw GitHub Actions, GitLab CI, CircleCI, Azure Pipelines, or Bitbucket Pipelines YAML content offline and return structured security findings.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "content": {"type": "string", "description": "Raw YAML workflow content."},
                 "filename": {"type": "string", "description": "Optional virtual filename (e.g. .github/workflows/ci.yml).", "default": ".github/workflows/workflow.yml"},
-                "platform": {"type": "string", "enum": ["auto", "github", "gitlab", "circleci"], "default": "auto"},
+                "platform": {"type": "string", "enum": ["auto", "github", "gitlab", "circleci", "azure", "bitbucket"], "default": "auto"},
             },
             "required": ["content"],
         },
@@ -35,7 +35,8 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Path to workflow file or directory."},
-                "platform": {"type": "string", "enum": ["auto", "github", "gitlab", "circleci"], "default": "auto"},
+                "platform": {"type": "string", "enum": ["auto", "github", "gitlab", "circleci", "azure", "bitbucket"], "default": "auto"},
+                "changed_since": {"type": "string", "description": "Optional git ref to audit only changed workflow files."},
             },
             "required": ["path"],
         },
@@ -79,7 +80,8 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     if name == "audit_path":
         path = str(args.get("path", "."))
         platform = str(args.get("platform", "auto"))
-        res = audit_paths([path], platform=platform)
+        changed_since = str(args.get("changed_since", "")).strip() or None
+        res = audit_paths([path], platform=platform, changed_since=changed_since)
         payload = {
             "files_scanned": res["files_scanned"],
             "scanned": res["scanned"],

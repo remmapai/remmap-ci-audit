@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 SEVERITY_ORDER = {"error": 3, "warning": 2, "info": 1}
 
@@ -31,14 +31,27 @@ class Finding:
     evidence: str = ""
     remediation: str = ""
     cwe: str = ""
+    fix: Optional[Any] = None
 
     def fingerprint(self) -> str:
         norm_ev = " ".join(self.evidence.split())[:120]
         return f"{self.rule_id}|{self.file}|{norm_ev}"
 
     def to_dict(self) -> Dict[str, Any]:
-        d = asdict(self)
-        d["fingerprint"] = self.fingerprint()
+        d = {
+            "rule_id": self.rule_id,
+            "severity": self.severity,
+            "platform": self.platform,
+            "file": self.file,
+            "line": self.line,
+            "message": self.message,
+            "evidence": self.evidence,
+            "remediation": self.remediation,
+            "cwe": self.cwe,
+            "fingerprint": self.fingerprint(),
+        }
+        if self.fix is not None:
+            d["fix"] = {"description": self.fix.description}
         return d
 
 
@@ -302,6 +315,106 @@ RULES_LIST: List[Rule] = [
         cwe="CWE-829",
         description="Workflow job targets a self-hosted runner matching the disposable grw<digits> label pattern observed in ARTEX Agentic Offensive Framework supply-chain intrusions.",
         remediation="Use GitHub-hosted runners (e.g. ubuntu-latest) or explicitly vetted, organization-managed self-hosted runner groups.",
+    ),
+    Rule(
+        id="CI027",
+        title="Unpinned Azure Pipelines template repository or task reference",
+        severity="warning",
+        platform="azure",
+        category="supply-chain",
+        cwe="CWE-829",
+        description="Azure Pipelines references an external template repository on a mutable branch (e.g. refs/heads/main) or an unpinned task version (@0/@latest).",
+        remediation="Pin external Azure Pipelines template repositories to an immutable 40-character commit SHA or version tag and pin tasks to explicit major versions.",
+    ),
+    Rule(
+        id="CI028",
+        title="Azure Pipelines secret leakage or untrusted logging command",
+        severity="error",
+        platform="azure",
+        category="secrets",
+        cwe="CWE-532",
+        description="Azure Pipelines script prints a secret macro variable (e.g. $(API_TOKEN), $(PASSWORD)) or injects untrusted input into ##vso[task.setvariable] / ##vso[task.prependpath] logging commands.",
+        remediation="Never echo secret variables in scripts, mark secrets with issecret=true, and avoid interpolating untrusted branch/PR metadata into ##vso logging commands.",
+    ),
+    Rule(
+        id="CI029",
+        title="Overly broad Azure Pipelines System.AccessToken or persisted checkout credentials",
+        severity="warning",
+        platform="azure",
+        category="least-privilege",
+        cwe="CWE-250",
+        description="Azure Pipelines sets persistCredentials: true on checkout or exposes $(System.AccessToken) broadly to scripts.",
+        remediation="Set persistCredentials: false on checkout steps and scope $(System.AccessToken) only to trusted, minimal steps on protected branches.",
+    ),
+    Rule(
+        id="CI030",
+        title="Azure Pipelines untrusted PR trigger or fork secret/injection exposure",
+        severity="error",
+        platform="azure",
+        category="injection",
+        cwe="CWE-78",
+        description="Azure Pipelines enables fork secret access (makeSecretsAvailableToBuildsOfForks: true) or interpolates untrusted PR/branch variables (e.g. $(Build.SourceBranchName), $(System.PullRequest.SourceBranch)) directly into shell/PowerShell scripts.",
+        remediation="Keep makeSecretsAvailableToBuildsOfForks disabled and pass PR/branch metadata through step env: variables with proper quoting instead of direct macro expansion.",
+    ),
+    Rule(
+        id="CI031",
+        title="Privileged Docker or container execution in Azure Pipelines",
+        severity="error",
+        platform="azure",
+        category="container-security",
+        cwe="CWE-250",
+        description="Azure Pipelines runs a container or Docker command with --privileged or mounts the host Docker socket (/var/run/docker.sock).",
+        remediation="Remove --privileged and host docker.sock mounts; use rootless container builds (e.g. Kaniko or Buildah) in isolated build agents.",
+    ),
+    Rule(
+        id="CI032",
+        title="Unpinned Bitbucket Pipe version",
+        severity="warning",
+        platform="bitbucket",
+        category="supply-chain",
+        cwe="CWE-829",
+        description="Bitbucket Pipelines references a pipe without an exact major.minor.patch version (e.g. :latest, :main, or major-only tag).",
+        remediation="Pin every Bitbucket pipe to an immutable major.minor.patch release, e.g. atlassian/aws-s3-deploy:1.5.0.",
+    ),
+    Rule(
+        id="CI033",
+        title="Bitbucket Pipelines secret variable potentially leaked to logs",
+        severity="error",
+        platform="bitbucket",
+        category="secrets",
+        cwe="CWE-532",
+        description="Bitbucket Pipelines script prints a sensitive environment variable (e.g. $BITBUCKET_STEP_OIDC_TOKEN, $AWS_SECRET_ACCESS_KEY, $API_TOKEN) to build logs.",
+        remediation="Remove commands that echo or dump sensitive variables and use Bitbucket secured repository/deployment variables.",
+    ),
+    Rule(
+        id="CI034",
+        title="Overly broad Bitbucket Pipelines OIDC token or sensitive artifact exposure",
+        severity="warning",
+        platform="bitbucket",
+        category="least-privilege",
+        cwe="CWE-250",
+        description="Bitbucket Pipelines enables oidc: true without scoping to a deployment environment, or publishes sensitive files (.env, *.pem, *.key, id_rsa) in artifacts.",
+        remediation="Scope oidc: true steps to explicit deployment environments on protected branches and exclude secret/key files from artifacts.",
+    ),
+    Rule(
+        id="CI035",
+        title="Bitbucket Pipelines untrusted pull-request trigger or script injection",
+        severity="error",
+        platform="bitbucket",
+        category="injection",
+        cwe="CWE-78",
+        description="Bitbucket pull-requests pipeline runs a production deployment/OIDC step or passes untrusted $BITBUCKET_BRANCH / $BITBUCKET_PR_ID variables into eval or subshell (-c).",
+        remediation="Restrict deployment and OIDC steps to protected branch pipelines and never pass branch/PR variables into eval or sh -c.",
+    ),
+    Rule(
+        id="CI036",
+        title="Privileged Docker or root container execution in Bitbucket Pipelines",
+        severity="error",
+        platform="bitbucket",
+        category="container-security",
+        cwe="CWE-250",
+        description="Bitbucket Pipelines executes docker run --privileged, mounts /var/run/docker.sock, or configures image run-as-user: 0.",
+        remediation="Avoid --privileged, docker.sock mounts, and root run-as-user: 0; run build containers as a non-root UID.",
     ),
 ]
 

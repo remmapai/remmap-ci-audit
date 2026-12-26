@@ -1,293 +1,231 @@
-"""Deterministic offline CI/CD workflow parser and rule engine (Python 3.9+ stdlib)."""
+"""AST-driven offline security audit engine for CI/CD workflows.
+
+Supports GitHub Actions (with local reusable workflow & composite action
+resolution and ${{ }} taint tracking), GitLab CI, CircleCI, Azure Pipelines,
+and Bitbucket Pipelines using a zero-dependency stdlib YAML tree parser.
+"""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from .fixer import compute_fix_for_finding, get_changed_files_since
+from .platforms_extra import audit_azure, audit_bitbucket
 from .rules import Finding, RULES, sort_findings
-
-IGNORE_RE = re.compile(r"#\s*remmap-ci-audit:\s*ignore(?:\s+([A-Za-z0-9_,\s-]+))?", re.IGNORECASE)
-FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
-
-UNTRUSTED_GHA_EXPR_RE = re.compile(
-    r"\$\{\{\s*("
-    r"github\.head_ref"
-    r"|github\.event\.issue\.(?:title|body)"
-    r"|github\.event\.pull_request\.(?:title|body|head\.ref|head\.label|head\.repo\.default_branch)"
-    r"|github\.event\.comment\.body"
-    r"|github\.event\.review\.body"
-    r"|github\.event\.review_comment\.body"
-    r"|github\.event\.discussion\.(?:title|body)"
-    r"|github\.event\.head_commit\.(?:message|author\.name|author\.email)"
-    r"|github\.event\.commits\[[^\]]*\]\.(?:message|author\.name|author\.email)"
-    r"|github\.event\.pages\[[^\]]*\]\.page_name"
-    r"|github\.event\.workflow_run\.(?:head_branch|head_commit\.message|head_repository\.full_name)"
-    r")\s*\}\}"
+from .taint import (
+    analyze_github_script,
+    analyze_run_script,
+    classify_env_taint,
+    extract_expressions,
+    find_untrusted_context,
 )
+from .yaml_parser import MappingNode, ScalarNode, SequenceNode, YamlNode, parse_yaml
 
-PR_HEAD_REF_RE = re.compile(
-    r"(github\.event\.pull_request\.head\.(?:sha|ref)|refs/pull/\$\{\{[^}]*\}\}/(?:merge|head)|github\.head_ref)"
-)
+SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+INLINE_IGNORE_RE = re.compile(r"#\s*remmap-ci-audit:\s*ignore\s+([A-Za-z0-9_,\s-]+)", re.I)
 
-REMOTE_PIPE_SH_RE = re.compile(
-    r"\b(?:curl|wget)\b[^\n|;&]*\|\s*(?:sudo\s+)?(?:env\s+)?(?:sh|bash|zsh|dash|ksh|ash|python3?|perl|ruby|node|pwsh|powershell)\b",
-    re.IGNORECASE,
-)
-
-POWERSHELL_IEX_RE = re.compile(
-    r"\b(?:iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|]*\|\s*(?:iex|Invoke-Expression)\b",
-    re.IGNORECASE,
-)
-
-TLS_DISABLE_PATTERNS = [
-    (re.compile(r"\bcurl\b[^\n]*(?:\s-k(?:\s|$)|\s--insecure\b)"), "curl with -k/--insecure"),
-    (re.compile(r"\bwget\b[^\n]*--no-check-certificate\b"), "wget with --no-check-certificate"),
-    (re.compile(r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0['\"]?"), "NODE_TLS_REJECT_UNAUTHORIZED=0"),
-    (re.compile(r"\bGIT_SSL_NO_VERIFY\s*=\s*['\"]?(?:true|1)['\"]?", re.IGNORECASE), "GIT_SSL_NO_VERIFY=true"),
-    (re.compile(r"\bgit\s+config\b[^\n]*http\.sslVerify\s+false\b", re.IGNORECASE), "git http.sslVerify false"),
-    (re.compile(r"\bnpm\s+config\s+set\s+strict-ssl\s+false\b", re.IGNORECASE), "npm strict-ssl false"),
-    (re.compile(r"\bPIP_TRUSTED_HOST\s*="), "PIP_TRUSTED_HOST"),
-]
-
-HARDCODED_SECRET_PATTERNS = [
-    (re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"), "GitHub classic personal access token"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "GitHub fine-grained personal access token"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS access key ID"),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "Slack token"),
-    (re.compile(r"\bsk-(?:live|proj|ant-api03)-[A-Za-z0-9_-]{20,}\b"), "API secret key"),
-    (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"), "PEM private key"),
-]
-
-SECRET_PRINT_PATTERNS = [
-    (re.compile(r"\b(?:echo|printf)\b[^\n]*\$\{\{\s*secrets\.[A-Za-z0-9_]+\s*\}\}"), "echo/printf of GitHub secret expression"),
-    (re.compile(r"\b(?:echo|printf)\b[^\n]*\$\{?(?:[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|API_KEY|PRIVATE_KEY)[A-Z0-9_]*)\}?"), "echo/printf of secret-like environment variable"),
-    (re.compile(r"^\s*(?:env|printenv)\s*(?:$|[|;>&])"), "unfiltered env/printenv dump"),
-    (re.compile(r"\bcurl\b[^\n]*[?&][^=\s]+=\$\{\{\s*secrets\.[A-Za-z0-9_]+\s*\}\}"), "secret passed in curl URL query string"),
-]
-
-GITLAB_SECRET_PRINT_RE = re.compile(
-    r"\b(?:echo|printf)\b[^\n]*\$\{?(?:CI_JOB_TOKEN|CI_REGISTRY_PASSWORD|CI_DEPLOY_PASSWORD|CI_REPOSITORY_URL)\b"
-)
-
-GITHUB_ENV_PATH_WRITE_RE = re.compile(r">>\s*\"?\$\{?GITHUB_(?:ENV|PATH)\}?\"?")
-
-CIRCLECI_UNSAFE_EVAL_RE = re.compile(
-    r"\b(?:eval|sh\s+-c|bash\s+-c)\b[^\n]*\$\{?(?:CIRCLE_PR_USERNAME|CIRCLE_BRANCH|CIRCLE_TAG|CIRCLE_PR_REPONAME)\b"
-)
-
+UNTRUSTED_TRIGGERS = {"pull_request_target", "issue_comment", "workflow_run", "pull_request"}
+PRIVILEGED_UNTRUSTED_TRIGGERS = {"pull_request_target", "issue_comment", "workflow_run"}
 SENSITIVE_WRITE_SCOPES = {
     "contents",
     "packages",
     "actions",
-    "security-events",
-    "id-token",
     "deployments",
-    "pages",
+    "id-token",
+    "security-events",
+    "statuses",
 }
 
-UNTRUSTED_TRIGGERS = {"pull_request", "pull_request_target", "issue_comment", "fork"}
-PRIVILEGED_UNTRUSTED_TRIGGERS = {"pull_request_target", "workflow_run", "issue_comment"}
-
-SECURITY_JOB_NAME_RE = re.compile(
-    r"(?:sec|sast|dast|secret|audit|scan|compliance|vuln|trivy|semgrep|gitleaks|bandit|dependency)",
-    re.IGNORECASE,
+# Common regexes
+SECRET_PRINT_RE = re.compile(
+    r"\b(?:echo|printf|printenv|cat)\b[^\n]*(?:\$\{\{\s*secrets\.[A-Za-z0-9_]+\s*\}\}|\$\{?(?:GITHUB_TOKEN|NPM_TOKEN|AWS_SECRET_ACCESS_KEY|DOCKER_PASSWORD|PYPI_API_TOKEN|SONAR_TOKEN|[A-Z0-9_]*(?:SECRET|PASSWORD|PASSWD|PRIVATE_KEY)[A-Z0-9_]*)\}?)",
+    re.I,
 )
-DEPLOY_JOB_NAME_RE = re.compile(
-    r"(?:deploy|release|publish|prod|production)",
-    re.IGNORECASE,
+CURL_PIPE_SH_RE = re.compile(
+    r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|da|z|k)?sh\b",
+    re.I,
+)
+HARDCODED_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----")),
+    ("GitHub PAT", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,})\b")),
+    ("AWS Access Key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("API secret key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+)
+TLS_DISABLED_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("curl with -k/--insecure", re.compile(r"\bcurl\b[^\n]*(?:\s-k\b|\s--insecure\b)", re.I)),
+    ("wget with --no-check-certificate", re.compile(r"\bwget\b[^\n]*--no-check-certificate\b", re.I)),
+    ("NODE_TLS_REJECT_UNAUTHORIZED=0", re.compile(r'\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["\']?0["\']?')),
+    ("GIT_SSL_NO_VERIFY=true", re.compile(r'\bGIT_SSL_NO_VERIFY\s*=\s*["\']?(?:true|1)["\']?', re.I)),
+    ("strict-ssl disabled", re.compile(r"\bstrict-ssl\s+(?:false|0)\b", re.I)),
+)
+GITHUB_ENV_WRITE_RE = re.compile(r'>>\s*["\']?\$\{?(?:GITHUB_ENV|GITHUB_PATH)\}?["\']?')
+ARTEX_TOJSON_SECRETS_RE = re.compile(r"toJSON\s*\(\s*secrets\s*\)", re.I)
+ARTEX_TASK_PATH_RE = re.compile(r"/app/data/tasks/", re.I)
+DISPOSABLE_GRW_RUNNER_RE = re.compile(r"^grw\d+$", re.I)
+UNTRUSTED_PR_REF_RE = re.compile(
+    r"github\.(?:event\.pull_request\.head\.(?:sha|ref)|head_ref)",
+    re.I,
 )
 
-GHA_EXPR_OPEN = "$" + "{{"
+# GitLab regexes
+GITLAB_SECURITY_JOB_RE = re.compile(
+    r"(?:sast|dast|secret|security|compliance|audit|dependency[_-]?scanning|container[_-]?scanning|license|trivy|semgrep|gitleaks|bandit)",
+    re.I,
+)
+GITLAB_DEPLOY_JOB_RE = re.compile(r"(?:deploy|release|publish|prod(?:uction)?)", re.I)
+GITLAB_SECRET_ECHO_RE = re.compile(
+    r"\b(?:echo|printf|printenv|env)\b[^\n]*\$\{?(?:CI_JOB_TOKEN|CI_REGISTRY_PASSWORD|CI_DEPLOY_PASSWORD|CI_REPOSITORY_URL|GITLAB_TOKEN|[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PRIVATE_KEY)[A-Z0-9_]*)\}?",
+    re.I,
+)
+GITLAB_SENSITIVE_ARTIFACT_RE = re.compile(r"(?:^|/|\\)(?:\.env(?:\.[^/\\]+)?|id_rsa|.*\.(?:pem|key|p12|pfx))$|^\.$", re.I)
+GITLAB_MUTABLE_REFS = {"main", "master", "develop", "dev", "head", "latest"}
+
+# CircleCI regexes
+CIRCLECI_UNSAFE_EVAL_RE = re.compile(
+    r"\b(?:eval|(?:ba|da|z|k)?sh\s+-[a-z]*c)\b[^\n]*\$\{?(?:CIRCLE_PR_USERNAME|CIRCLE_PR_REPONAME|CIRCLE_BRANCH|CIRCLE_TAG|CIRCLE_USERNAME)\}?",
+    re.I,
+)
 
 
-def _strip_inline_comment(line: str) -> str:
-    in_s = False
-    in_d = False
-    for idx, ch in enumerate(line):
-        if ch == "'" and not in_d:
-            in_s = not in_s
-        elif ch == '"' and not in_s:
-            in_d = not in_d
-        elif ch == "#" and not in_s and not in_d:
-            if idx == 0 or line[idx - 1].isspace():
-                return line[:idx].rstrip()
-    return line.rstrip()
-
-
-def _indent_of(line: str) -> int:
-    return len(line) - len(line.lstrip(" "))
-
-
-def _unquote(val: str) -> str:
-    v = val.strip()
-    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
-        return v[1:-1]
-    return v
+@dataclass
+class _CallerContext:
+    triggers: Set[str] = field(default_factory=set)
+    has_write_perms: bool = False
+    inherit_secrets: bool = False
+    tainted_inputs: Dict[str, str] = field(default_factory=dict)
+    caller_file: Optional[str] = None
 
 
 def _parse_inline_ignores(lines: Sequence[str]) -> Dict[int, Set[str]]:
     ignores: Dict[int, Set[str]] = {}
-    for idx, raw in enumerate(lines, start=1):
-        m = IGNORE_RE.search(raw)
+    for idx, line in enumerate(lines):
+        m = INLINE_IGNORE_RE.search(line)
         if not m:
             continue
-        ids_raw = (m.group(1) or "").strip()
-        if not ids_raw:
-            rule_set = {"*"}
-        else:
-            rule_set = {tok.strip().upper() for tok in re.split(r"[,\s]+", ids_raw) if tok.strip()}
-        ignores.setdefault(idx, set()).update(rule_set)
-        if raw.lstrip().startswith("#"):
-            nxt = idx + 1
-            while nxt <= len(lines) and not lines[nxt - 1].strip():
-                nxt += 1
-            if nxt <= len(lines):
-                ignores.setdefault(nxt, set()).update(rule_set)
+        tokens = {t.strip().upper() for t in re.split(r"[,\s]+", m.group(1)) if t.strip()}
+        line_no = idx + 1
+        ignores.setdefault(line_no, set()).update(tokens)
+        # Also allow comment-only line to suppress the next line
+        if line.lstrip().startswith("#"):
+            ignores.setdefault(line_no + 1, set()).update(tokens)
     return ignores
 
 
 def _is_ignored(ignores: Dict[int, Set[str]], line_no: int, rule_id: str) -> bool:
-    s = ignores.get(line_no)
-    if not s:
+    sup = ignores.get(line_no)
+    if not sup:
         return False
-    return "*" in s or rule_id.upper() in s
+    return "ALL" in sup or "*" in sup or rule_id.upper() in sup
 
 
 def _is_unpinned_image(image_ref: str) -> bool:
-    ref = _unquote(image_ref).strip()
-    if not ref or ref.startswith("$") or GHA_EXPR_OPEN in ref:
+    val = image_ref.strip()
+    if not val or val.startswith("$") or "${{" in val:
         return False
-    if "@sha256:" in ref:
+    if "@sha256:" in val:
         return False
-    last_slash = ref.rfind("/")
-    after_slash = ref[last_slash + 1 :] if last_slash != -1 else ref
-    if ":" not in after_slash:
+    # Strip registry host port if present (e.g. registry:5000/org/img:tag)
+    last_slash = val.rfind("/")
+    tag_part = val[last_slash + 1 :] if last_slash >= 0 else val
+    if ":" not in tag_part:
         return True
-    tag = after_slash.split(":", 1)[1].strip().lower()
-    return tag in ("", "latest", "main", "master", "edge", "nightly")
+    _, tag = tag_part.rsplit(":", 1)
+    return tag.lower() in ("", "latest", "stable", "edge", "nightly", "main", "master", "dind")
 
 
 def detect_platform(file_path: str, content: str, forced: str = "auto") -> Optional[str]:
-    if forced in ("github", "gitlab", "circleci"):
+    if forced and forced != "auto":
         return forced
     norm = file_path.replace("\\", "/").lower()
-    base = os.path.basename(norm)
-    if ".github/workflows/" in norm or base in ("action.yml", "action.yaml"):
+    fname = os.path.basename(norm)
+
+    if "/.github/workflows/" in norm or norm.startswith(".github/workflows/"):
         return "github"
-    if ".circleci/" in norm or "circleci" in base:
+    if fname == ".gitlab-ci.yml" or fname == ".gitlab-ci.yaml" or fname.endswith((".gitlab-ci.yml", ".gitlab-ci.yaml")):
+        return "gitlab"
+    if "/.circleci/" in norm or norm.startswith(".circleci/"):
         return "circleci"
-    if ".gitlab-ci" in base or "gitlab-ci" in base:
-        return "gitlab"
-    has_on = bool(re.search(r"(?m)^(?:\"on\"|'on'|on)\s*:", content))
-    has_jobs = bool(re.search(r"(?m)^jobs\s*:", content))
-    if has_on and has_jobs:
-        return "github"
-    if re.search(r"(?m)^runs\s*:\s*$", content) and re.search(r"(?m)^\s+using\s*:\s*['\"]?composite", content):
-        return "github"
-    if re.search(r"(?m)^version\s*:\s*['\"]?2(?:\.1)?['\"]?\s*$", content) and (
-        re.search(r"(?m)^(?:orbs|workflows|executors|jobs)\s*:", content)
+    if (
+        fname in ("azure-pipelines.yml", "azure-pipelines.yaml")
+        or fname.endswith((".azure-pipelines.yml", ".azure-pipelines.yaml"))
+        or "/.azure-pipelines/" in norm
+        or norm.startswith(".azure-pipelines/")
     ):
-        return "circleci"
-    if re.search(r"(?m)^(?:stages|variables|default|workflow)\s*:", content) and re.search(
-        r"(?m)^\s+script\s*:", content
+        return "azure"
+    if fname in ("bitbucket-pipelines.yml", "bitbucket-pipelines.yaml") or fname.endswith(
+        (".bitbucket-pipelines.yml", ".bitbucket-pipelines.yaml")
     ):
-        return "gitlab"
-    if re.search(r"(?m)^\s+script\s*:", content) and (
-        re.search(r"(?m)^\s+(?:stage|artifacts|allow_failure|services)\s*:", content)
-    ):
-        return "gitlab"
+        return "bitbucket"
+
+    # Content-based detection using AST top-level keys
+    root = parse_yaml(content)
+    if isinstance(root, MappingNode):
+        keys = set(root.items.keys())
+        if "pipelines" in keys:
+            return "bitbucket"
+        if "version" in keys and ({"jobs", "workflows", "orbs", "executors"} & keys):
+            ver = root.get("version")
+            if isinstance(ver, ScalarNode) and str(ver.value).startswith("2"):
+                return "circleci"
+        if "jobs" in keys and ("on" in keys or "permissions" in keys):
+            return "github"
+        if ({"trigger", "pr", "pool", "resources"} & keys) and ({"stages", "jobs", "steps"} & keys):
+            return "azure"
+        if "steps" in keys:
+            steps_node = root.get("steps")
+            if isinstance(steps_node, SequenceNode):
+                for s in steps_node.items:
+                    if isinstance(s, MappingNode) and ({"task", "bash", "pwsh", "powershell", "script", "checkout"} & set(s.items.keys())):
+                        return "azure"
+        if "stages" in keys or "include" in keys:
+            return "gitlab"
+        # GitLab job definitions with script:
+        for v in root.items.values():
+            if isinstance(v, MappingNode) and ("script" in v.items or "before_script" in v.items):
+                return "gitlab"
     return None
-
-
-def _extract_command_blocks(lines: Sequence[str], key_names: Tuple[str, ...]) -> List[Tuple[int, str]]:
-    out: List[Tuple[int, str]] = []
-    key_re = re.compile(
-        r"^(\s*)(?:-\s+)?(?:" + "|".join(re.escape(k) for k in key_names) + r")\s*:\s*(.*)$"
-    )
-    i = 0
-    n = len(lines)
-    while i < n:
-        raw = lines[i]
-        stripped = _strip_inline_comment(raw)
-        m = key_re.match(stripped)
-        if not m:
-            i += 1
-            continue
-        base_indent = len(m.group(1))
-        if raw.lstrip().startswith("- "):
-            base_indent += 2
-        rest = m.group(2).strip()
-        if rest in ("|", "|-", "|+", ">", ">-", ">+"):
-            i += 1
-            block_indent: Optional[int] = None
-            while i < n:
-                ln = lines[i]
-                if not ln.strip():
-                    i += 1
-                    continue
-                ind = _indent_of(ln)
-                if block_indent is None:
-                    if ind <= base_indent:
-                        break
-                    block_indent = ind
-                elif ind < block_indent:
-                    break
-                out.append((i + 1, ln.strip()))
-                i += 1
-            continue
-        elif rest == "":
-            i += 1
-            while i < n:
-                ln = lines[i]
-                if not ln.strip() or ln.lstrip().startswith("#"):
-                    i += 1
-                    continue
-                ind = _indent_of(ln)
-                if ind <= base_indent:
-                    break
-                s = _strip_inline_comment(ln).strip()
-                if s.startswith("- "):
-                    out.append((i + 1, _unquote(s[2:].strip())))
-                else:
-                    out.append((i + 1, s))
-                i += 1
-            continue
-        else:
-            out.append((i + 1, _unquote(rest)))
-            i += 1
-    return out
 
 
 def _add(
     findings: List[Finding],
     ignores: Dict[int, Set[str]],
+    lines: Sequence[str],
     rule_id: str,
     platform: str,
     file_path: str,
-    line: int,
+    line_no: int,
     message: str,
-    evidence: str,
+    evidence: str = "",
+    seen_keys: Optional[Set[Tuple[str, str, int, str]]] = None,
 ) -> None:
-    if _is_ignored(ignores, line, rule_id):
+    if _is_ignored(ignores, line_no, rule_id):
         return
+    ev = evidence.strip()[:200]
+    if seen_keys is not None:
+        dedup = (rule_id, file_path, line_no, ev)
+        if dedup in seen_keys:
+            return
+        seen_keys.add(dedup)
     rule = RULES[rule_id]
-    findings.append(
-        Finding(
-            rule_id=rule.id,
-            severity=rule.severity,
-            platform=platform,
-            file=file_path,
-            line=line,
-            message=message,
-            evidence=evidence.strip()[:200],
-            remediation=rule.remediation,
-            cwe=rule.cwe,
-        )
+    f = Finding(
+        rule_id=rule.id,
+        severity=rule.severity,
+        platform=platform,
+        file=file_path,
+        line=max(1, line_no),
+        message=message,
+        evidence=ev,
+        remediation=rule.remediation,
+        cwe=rule.cwe,
     )
+    f.fix = compute_fix_for_finding(f, lines)
+    findings.append(f)
 
 
 def _check_common(
@@ -296,779 +234,844 @@ def _check_common(
     platform: str,
     file_path: str,
     findings: List[Finding],
-    cmd_blocks: List[Tuple[int, str]],
+    cmd_blocks: Sequence[Tuple[int, str]],
+    seen_keys: Set[Tuple[str, str, int, str]],
 ) -> None:
-    for line_no, raw in enumerate(lines, start=1):
-        if raw.lstrip().startswith("#"):
+    # CI012: Hardcoded secrets across whole file
+    for idx, raw in enumerate(lines):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        code = _strip_inline_comment(raw)
-        if not code:
-            continue
-        for pat, desc in HARDCODED_SECRET_PATTERNS:
-            if pat.search(code):
+        for label, pat in HARDCODED_SECRET_PATTERNS:
+            if pat.search(raw):
                 _add(
                     findings,
                     ignores,
+                    lines,
                     "CI012",
                     platform,
                     file_path,
-                    line_no,
-                    f"Hardcoded {desc} detected in workflow file.",
-                    code,
+                    idx + 1,
+                    f"Hardcoded {label} detected in workflow file.",
+                    stripped,
+                    seen_keys,
                 )
                 break
 
-    seen_xtrace_warned = False
-    has_secret_ref = any("secrets." in ln or "SECRET" in ln or "TOKEN" in ln for ln in lines)
+    # Command-level checks: CI008, CI009, CI024
     for line_no, cmd in cmd_blocks:
-        if cmd.lstrip().startswith("#"):
+        stripped = cmd.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        for pat, desc in SECRET_PRINT_PATTERNS:
-            if pat.search(cmd):
-                _add(
-                    findings,
-                    ignores,
-                    "CI008",
-                    platform,
-                    file_path,
-                    line_no,
-                    f"Potential secret leak to logs ({desc}).",
-                    cmd,
-                )
-                break
-        if has_secret_ref and not seen_xtrace_warned and re.search(r"\bset\s+-[a-zA-Z]*x", cmd):
-            seen_xtrace_warned = True
+        if SECRET_PRINT_RE.search(stripped):
             _add(
                 findings,
                 ignores,
+                lines,
                 "CI008",
                 platform,
                 file_path,
                 line_no,
-                "Shell xtrace (set -x) enabled in workflow referencing secrets, which can print secret values to logs.",
-                cmd,
+                "Sensitive secret or token potentially printed to CI build logs.",
+                stripped,
+                seen_keys,
             )
-
-        if REMOTE_PIPE_SH_RE.search(cmd) or POWERSHELL_IEX_RE.search(cmd):
+        if CURL_PIPE_SH_RE.search(stripped):
             _add(
                 findings,
                 ignores,
+                lines,
                 "CI009",
                 platform,
                 file_path,
                 line_no,
-                "Unverified remote script piped directly to shell/interpreter.",
-                cmd,
+                "Remote script downloaded and piped directly to shell without integrity verification.",
+                stripped,
+                seen_keys,
             )
-
-        for pat, desc in TLS_DISABLE_PATTERNS:
-            if pat.search(cmd):
+        for label, pat in TLS_DISABLED_PATTERNS:
+            if pat.search(stripped):
                 _add(
                     findings,
                     ignores,
+                    lines,
                     "CI024",
                     platform,
                     file_path,
                     line_no,
-                    f"TLS certificate verification disabled ({desc}).",
-                    cmd,
+                    f"TLS certificate verification disabled ({label}).",
+                    stripped,
+                    seen_keys,
                 )
                 break
 
 
-def _extract_gha_triggers(lines: Sequence[str]) -> Set[str]:
-    triggers: Set[str] = set()
-    i = 0
-    n = len(lines)
-    while i < n:
-        raw = lines[i]
-        code = _strip_inline_comment(raw)
-        m = re.match(r"^(?:\"on\"|'on'|on)\s*:\s*(.*)$", code)
-        if m:
-            rest = m.group(1).strip()
-            if rest:
-                cleaned = rest.strip("[]")
-                for part in cleaned.split(","):
-                    tok = _unquote(part.strip())
-                    if tok:
-                        triggers.add(tok)
-                break
-            i += 1
-            while i < n:
-                ln = lines[i]
-                if not ln.strip() or ln.lstrip().startswith("#"):
-                    i += 1
-                    continue
-                ind = _indent_of(ln)
-                if ind == 0:
-                    break
-                s = _strip_inline_comment(ln).strip()
-                if ind == 2:
-                    if s.startswith("- "):
-                        triggers.add(_unquote(s[2:].strip()))
-                    elif ":" in s:
-                        triggers.add(_unquote(s.split(":", 1)[0].strip()))
-                i += 1
+def _find_repo_root(file_path: str) -> Optional[Path]:
+    if not file_path or file_path.startswith("<"):
+        return None
+    try:
+        p = Path(file_path).resolve()
+    except OSError:
+        return None
+    cur = p.parent if p.is_file() else p
+    for _ in range(8):
+        if (cur / ".github").is_dir() or (cur / ".git").exists():
+            return cur
+        if cur.parent == cur:
             break
-        i += 1
+        cur = cur.parent
+    return None
+
+
+def _extract_env_dict(node: Optional[YamlNode]) -> Dict[str, str]:
+    if not isinstance(node, MappingNode):
+        return {}
+    out: Dict[str, str] = {}
+    for k_node, v_node in node.pairs:
+        if isinstance(v_node, ScalarNode):
+            out[k_node.as_str()] = v_node.as_str()
+    return out
+
+
+def _extract_gha_triggers_ast(root: MappingNode) -> Set[str]:
+    on_node = root.get("on")
+    triggers: Set[str] = set()
+    if isinstance(on_node, ScalarNode):
+        val = on_node.as_str().strip()
+        if val:
+            triggers.add(val)
+    elif isinstance(on_node, SequenceNode):
+        for item in on_node.items:
+            if isinstance(item, ScalarNode) and item.as_str().strip():
+                triggers.add(item.as_str().strip())
+    elif isinstance(on_node, MappingNode):
+        for k_node, _ in on_node.pairs:
+            triggers.add(k_node.as_str().strip())
     return triggers
 
 
-def _audit_github(
+def _audit_permissions_node(
+    perm_node: YamlNode,
+    perm_line: int,
+    triggers: Set[str],
+    add: Any,
+) -> bool:
+    """Audit a permissions: node and return True if any write permission is granted."""
+    has_write = False
+    if isinstance(perm_node, ScalarNode):
+        val = perm_node.as_str().strip().lower()
+        if val == "write-all":
+            has_write = True
+            add(
+                "CI004",
+                perm_line,
+                "Workflow or job sets permissions: write-all, granting write access to all GITHUB_TOKEN scopes.",
+                f"permissions: {perm_node.as_str()}",
+            )
+        return has_write
+
+    if isinstance(perm_node, MappingNode):
+        write_scopes: List[Tuple[str, int]] = []
+        for k_node, v_node in perm_node.pairs:
+            scope = k_node.as_str().strip().lower()
+            level = v_node.as_str().strip().lower() if isinstance(v_node, ScalarNode) else ""
+            if level == "write":
+                has_write = True
+                write_scopes.append((scope, k_node.line))
+                if scope in SENSITIVE_WRITE_SCOPES and (triggers & UNTRUSTED_TRIGGERS):
+                    add(
+                        "CI006",
+                        k_node.line,
+                        f"Sensitive write permission '{scope}: write' granted on untrusted trigger.",
+                        f"{scope}: write",
+                    )
+        if len(write_scopes) >= 3:
+            scopes_str = ", ".join(s for s, _ in write_scopes)
+            add(
+                "CI006",
+                perm_line,
+                f"Workflow or job grants {len(write_scopes)} write scopes together ({scopes_str}).",
+                "permissions: multiple write scopes",
+            )
+    return has_write
+
+
+def _extract_runs_on_labels(node: Optional[YamlNode]) -> List[Tuple[int, str]]:
+    labels: List[Tuple[int, str]] = []
+    if isinstance(node, ScalarNode):
+        val = node.as_str().strip()
+        if val:
+            labels.append((node.line, val))
+    elif isinstance(node, SequenceNode):
+        for item in node.items:
+            if isinstance(item, ScalarNode) and item.as_str().strip():
+                labels.append((item.line, item.as_str().strip()))
+    elif isinstance(node, MappingNode):
+        lbl_node = node.get("labels")
+        if lbl_node is not None:
+            labels.extend(_extract_runs_on_labels(lbl_node))
+        grp_node = node.get("group")
+        if isinstance(grp_node, ScalarNode) and grp_node.as_str().strip():
+            labels.append((grp_node.line, grp_node.as_str().strip()))
+    return labels
+
+
+def _audit_github_steps(
+    steps_node: SequenceNode,
+    triggers: Set[str],
+    has_write_perms: bool,
+    base_tainted_env: Dict[str, str],
+    tainted_inputs: Dict[str, str],
     lines: Sequence[str],
     ignores: Dict[int, Set[str]],
     file_path: str,
     findings: List[Finding],
+    seen_keys: Set[Tuple[str, str, int, str]],
+    cmd_blocks: List[Tuple[int, str]],
+    repo_root: Optional[Path],
+    visited: Set[Path],
 ) -> None:
-    is_composite_action = any(re.match(r"^runs\s*:", ln) for ln in lines) and not any(
-        re.match(r"^jobs\s*:", ln) for ln in lines
-    )
-    triggers = _extract_gha_triggers(lines) if not is_composite_action else set()
-    has_untrusted_trigger = bool(triggers & UNTRUSTED_TRIGGERS)
-    has_priv_untrusted_trigger = bool(triggers & PRIVILEGED_UNTRUSTED_TRIGGERS)
+    def add(rule_id: str, line_no: int, message: str, evidence: str = "") -> None:
+        _add(findings, ignores, lines, rule_id, "github", file_path, line_no, message, evidence, seen_keys)
 
-    cmd_blocks = _extract_command_blocks(lines, ("run",))
-    _check_common(lines, ignores, "github", file_path, findings, cmd_blocks)
-
-    has_top_level_permissions = False
-    write_scopes_all: List[Tuple[int, str]] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        raw = lines[i]
-        code = _strip_inline_comment(raw)
-        if not code:
-            i += 1
+    for step in steps_node.items:
+        if not isinstance(step, MappingNode):
             continue
-        m_perm = re.match(r"^(\s*)permissions\s*:\s*(.*)$", code)
-        if m_perm:
-            p_ind = len(m_perm.group(1))
-            p_val = _unquote(m_perm.group(2).strip())
-            if p_ind == 0:
-                has_top_level_permissions = True
-            if p_val == "write-all":
-                _add(
-                    findings,
-                    ignores,
-                    "CI004",
-                    "github",
-                    file_path,
-                    i + 1,
-                    "Workflow/job grants permissions: write-all to GITHUB_TOKEN.",
-                    code,
-                )
-            elif p_val == "":
-                j = i + 1
-                block_writes: List[Tuple[int, str]] = []
-                while j < n:
-                    ln = lines[j]
-                    if not ln.strip() or ln.lstrip().startswith("#"):
-                        j += 1
-                        continue
-                    j_ind = _indent_of(ln)
-                    if j_ind <= p_ind:
-                        break
-                    sc = _strip_inline_comment(ln).strip()
-                    if ":" in sc:
-                        k, v = [x.strip() for x in sc.split(":", 1)]
-                        if _unquote(v) == "write":
-                            block_writes.append((j + 1, k))
-                            write_scopes_all.append((j + 1, k))
-                    j += 1
-                sensitive = [k for _, k in block_writes if k in SENSITIVE_WRITE_SCOPES]
-                if (has_priv_untrusted_trigger and sensitive) or len(block_writes) >= 3:
-                    first_line = block_writes[0][0]
-                    reason = (
-                        f"Sensitive write scopes ({', '.join(sensitive)}) granted with untrusted trigger ({', '.join(sorted(triggers & PRIVILEGED_UNTRUSTED_TRIGGERS))})."
-                        if (has_priv_untrusted_trigger and sensitive)
-                        else f"Excessive write scopes ({len(block_writes)}: {', '.join(k for _, k in block_writes)}) granted in a single permissions block."
-                    )
-                    _add(findings, ignores, "CI006", "github", file_path, first_line, reason, code)
-        i += 1
+        step_env = _extract_env_dict(step.get("env"))
+        step_tainted_env = classify_env_taint(step_env, inherited=base_tainted_env, tainted_inputs=tainted_inputs)
+        with_node = step.get("with")
+        with_map = with_node if isinstance(with_node, MappingNode) else None
 
+        # Step uses:
+        uses_node = step.get("uses")
+        if isinstance(uses_node, ScalarNode):
+            uses_val = uses_node.as_str().strip()
+            uses_line = uses_node.line
+            raw_ev = lines[uses_line - 1].strip() if 1 <= uses_line <= len(lines) else f"uses: {uses_val}"
 
-    # CI025: ARTEX / bulk secret exfiltration (toJSON(secrets) or /app/data/tasks/)
-    # CI026: Disposable self-hosted runner labels matching grw<digits>
-    artex_tojson_re = re.compile(r"toJSON\s*\(\s*secrets\s*\)", re.IGNORECASE)
-    artex_task_path_re = re.compile(r"/app/data/tasks/", re.IGNORECASE)
-    artex_runner_re = re.compile(
-        r"^\s*runs-on\s*:\s*(?:\[[^\]]*\bgrw\d{2,}\b[^\]]*\]|['\"]?grw\d{2,}['\"]?\s*$)",
-        re.IGNORECASE,
-    )
-    artex_runner_item_re = re.compile(r"^\s*-\s*['\"]?grw\d{2,}['\"]?\s*$", re.IGNORECASE)
-
-    in_runs_on_list = False
-    runs_on_indent = -1
-    for line_no, raw in enumerate(lines, start=1):
-        if raw.lstrip().startswith("#"):
-            continue
-        code = _strip_inline_comment(raw)
-        if not code:
-            continue
-        ind = _indent_of(raw)
-        if in_runs_on_list and ind <= runs_on_indent:
-            in_runs_on_list = False
-
-        if artex_tojson_re.search(code):
-            _add(
-                findings,
-                ignores,
-                "CI025",
-                "github",
-                file_path,
-                line_no,
-                "Bulk secret serialization via toJSON(secrets) detected (high-risk exfiltration / ARTEX AOF pattern).",
-                code,
-            )
-        elif artex_task_path_re.search(code):
-            _add(
-                findings,
-                ignores,
-                "CI025",
-                "github",
-                file_path,
-                line_no,
-                "ARTEX Agentic Offensive Framework task output path (/app/data/tasks/) detected in workflow.",
-                code,
-            )
-
-        if re.match(r"^\s*runs-on\s*:\s*$", code):
-            in_runs_on_list = True
-            runs_on_indent = ind
-        elif artex_runner_re.match(code) or (in_runs_on_list and artex_runner_item_re.match(code)):
-            _add(
-                findings,
-                ignores,
-                "CI026",
-                "github",
-                file_path,
-                line_no,
-                "Suspicious disposable self-hosted runner label (grw<digits>) associated with ARTEX AOF supply-chain attacks.",
-                code,
-            )
-
-    if not is_composite_action and not has_top_level_permissions:
-        _add(
-            findings,
-            ignores,
-            "CI005",
-            "github",
-            file_path,
-            1,
-            "GitHub Actions workflow does not declare a top-level permissions: block.",
-            lines[0] if lines else "",
-        )
-
-    for line_no, cmd in cmd_blocks:
-        if cmd.lstrip().startswith("#"):
-            continue
-        m_inj = UNTRUSTED_GHA_EXPR_RE.search(cmd)
-        if m_inj:
-            if GITHUB_ENV_PATH_WRITE_RE.search(cmd):
-                _add(
-                    findings,
-                    ignores,
-                    "CI013",
-                    "github",
-                    file_path,
-                    line_no,
-                    f"Untrusted expression '{m_inj.group(1)}' written to GITHUB_ENV or GITHUB_PATH.",
-                    cmd,
-                )
-            else:
-                _add(
-                    findings,
-                    ignores,
-                    "CI002",
-                    "github",
-                    file_path,
-                    line_no,
-                    f"Untrusted expression '{m_inj.group(1)}' interpolated directly inside run: script.",
-                    cmd,
-                )
-
-    has_download_artifact = False
-    download_artifact_line = 0
-    has_any_write = bool(write_scopes_all) or any("write-all" in ln for ln in lines)
-
-    for idx, raw in enumerate(lines):
-        line_no = idx + 1
-        code = _strip_inline_comment(raw)
-        if not code:
-            continue
-
-        m_uses = re.match(r"^\s*(?:-\s+)?uses\s*:\s*(.+)$", code)
-        if m_uses:
-            action_ref = _unquote(m_uses.group(1).strip())
-            if action_ref.startswith("docker://"):
-                img = action_ref[len("docker://") :]
-                if _is_unpinned_image(img):
-                    _add(
-                        findings,
-                        ignores,
+            if uses_val.startswith("docker://"):
+                img_ref = uses_val[len("docker://") :]
+                if _is_unpinned_image(img_ref):
+                    add(
                         "CI015",
-                        "github",
-                        file_path,
-                        line_no,
-                        f"Docker action image '{action_ref}' is not pinned to a version tag or digest.",
-                        code,
+                        uses_line,
+                        f"Docker action image '{img_ref}' uses :latest or omits a pinned version tag/digest.",
+                        raw_ev,
                     )
-            elif not action_ref.startswith("./") and not action_ref.startswith("../"):
-                if "@" not in action_ref:
-                    _add(
+            elif uses_val.startswith("./"):
+                # Local composite action resolution
+                if repo_root is not None:
+                    _resolve_local_composite_action(
+                        uses_val,
+                        with_map,
+                        step_tainted_env,
+                        tainted_inputs,
+                        triggers,
+                        has_write_perms,
+                        repo_root,
+                        visited,
                         findings,
-                        ignores,
-                        "CI001",
-                        "github",
-                        file_path,
-                        line_no,
-                        f"Action '{action_ref}' has no version or commit SHA pin.",
-                        code,
+                        seen_keys,
                     )
-                else:
-                    action_name, ref = action_ref.rsplit("@", 1)
-                    if not FULL_SHA_RE.match(ref):
-                        _add(
-                            findings,
-                            ignores,
-                            "CI001",
-                            "github",
-                            file_path,
-                            line_no,
-                            f"Action '{action_name}' is pinned to mutable ref '@{ref}' instead of a 40-char commit SHA.",
-                            code,
-                        )
-                    if action_name.lower() == "actions/checkout":
-                        step_indent = _indent_of(raw)
-                        has_persist_false = False
-                        pr_head_line = 0
-                        pr_head_ev = ""
-                        j = idx + 1
-                        while j < n:
-                            ln = lines[j]
-                            if not ln.strip() or ln.lstrip().startswith("#"):
-                                j += 1
-                                continue
-                            j_ind = _indent_of(ln)
-                            if j_ind <= step_indent or (
-                                ln.lstrip().startswith("- ") and j_ind <= step_indent + 2
-                            ):
-                                break
-                            sc = _strip_inline_comment(ln).strip()
-                            if re.match(r"^persist-credentials\s*:\s*['\"]?false['\"]?$", sc, re.IGNORECASE):
-                                has_persist_false = True
-                            if re.match(r"^ref\s*:", sc) and PR_HEAD_REF_RE.search(sc):
-                                pr_head_line = j + 1
-                                pr_head_ev = sc
-                            j += 1
-                        if "pull_request_target" in triggers and pr_head_line:
-                            _add(
-                                findings,
-                                ignores,
+            elif "@" in uses_val:
+                action_name, ref = uses_val.rsplit("@", 1)
+                if not SHA40_RE.match(ref):
+                    add(
+                        "CI001",
+                        uses_line,
+                        f"Action '{action_name}' is pinned to mutable ref '@{ref}' instead of a 40-char commit SHA.",
+                        raw_ev,
+                    )
+                low_action = action_name.lower()
+                # CI003 & CI014: actions/checkout
+                if low_action == "actions/checkout":
+                    if "pull_request_target" in triggers and with_map is not None:
+                        ref_in = with_map.get("ref")
+                        if isinstance(ref_in, ScalarNode) and UNTRUSTED_PR_REF_RE.search(ref_in.as_str()):
+                            add(
                                 "CI003",
-                                "github",
-                                file_path,
-                                pr_head_line,
-                                "pull_request_target workflow checks out untrusted PR head ref/SHA.",
-                                pr_head_ev,
+                                ref_in.line,
+                                "pull_request_target workflow checks out untrusted pull request head ref/SHA.",
+                                f"ref: {ref_in.as_str()}",
                             )
-                        if not has_persist_false and (has_any_write or has_priv_untrusted_trigger):
-                            _add(
-                                findings,
-                                ignores,
+                    is_priv_or_untrusted = has_write_perms or bool(triggers & PRIVILEGED_UNTRUSTED_TRIGGERS)
+                    if is_priv_or_untrusted:
+                        pc_node = with_map.get("persist-credentials") if with_map is not None else None
+                        pc_bool = pc_node.as_bool() if isinstance(pc_node, ScalarNode) else None
+                        if pc_bool is not False:
+                            add(
                                 "CI014",
-                                "github",
-                                file_path,
-                                line_no,
+                                uses_line,
                                 "actions/checkout omits 'persist-credentials: false' in a privileged or untrusted-trigger workflow.",
-                                code,
+                                raw_ev,
                             )
-                    elif action_name.lower() == "actions/download-artifact":
-                        has_download_artifact = True
-                        download_artifact_line = line_no
-                    elif action_name.lower() == "actions/cache" and has_priv_untrusted_trigger:
-                        _add(
-                            findings,
-                            ignores,
-                            "CI011",
-                            "github",
-                            file_path,
-                            line_no,
-                            "actions/cache used on privileged untrusted trigger (pull_request_target/workflow_run/issue_comment).",
-                            code,
+                # CI011: actions/cache on privileged untrusted triggers
+                if low_action == "actions/cache" and (triggers & PRIVILEGED_UNTRUSTED_TRIGGERS):
+                    add(
+                        "CI011",
+                        uses_line,
+                        "actions/cache used on privileged untrusted trigger (pull_request_target/workflow_run/issue_comment).",
+                        raw_ev,
+                    )
+                # CI010: workflow_run artifact download
+                if ("download-artifact" in low_action) and ("workflow_run" in triggers):
+                    add(
+                        "CI010",
+                        uses_line,
+                        "workflow_run downloads untrusted artifact from triggering workflow; treat contents as untrusted.",
+                        raw_ev,
+                    )
+                # CI002: actions/github-script taint tracking
+                if low_action == "actions/github-script" and with_map is not None:
+                    script_node = with_map.get("script")
+                    if isinstance(script_node, ScalarNode):
+                        for hit in analyze_github_script(script_node.iter_lines(), step_tainted_env, tainted_inputs):
+                            add("CI002", hit.line_no, hit.message, hit.evidence)
+
+        # Step run:
+        run_node = step.get("run")
+        if isinstance(run_node, ScalarNode):
+            run_lines = run_node.iter_lines()
+            cmd_blocks.extend(run_lines)
+            # CI002: ${{ }} & env taint tracking
+            for hit in analyze_run_script(run_lines, step_tainted_env, tainted_inputs):
+                add("CI002", hit.line_no, hit.message, hit.evidence)
+            # CI013: GITHUB_ENV / GITHUB_PATH injection
+            for ln_no, ln_text in run_lines:
+                stripped = ln_text.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if GITHUB_ENV_WRITE_RE.search(stripped):
+                    is_tainted = False
+                    for expr in extract_expressions(stripped):
+                        if find_untrusted_context(expr):
+                            is_tainted = True
+                            break
+                    if not is_tainted:
+                        for vname in step_tainted_env:
+                            if re.search(rf"\$\{{?{re.escape(vname)}\}}?", stripped):
+                                is_tainted = True
+                                break
+                    if is_tainted:
+                        add(
+                            "CI013",
+                            ln_no,
+                            "Untrusted expression or tainted variable written directly to GITHUB_ENV or GITHUB_PATH.",
+                            stripped,
                         )
 
-        m_runs = re.match(r"^\s*runs-on\s*:\s*(.+)$", code)
-        if m_runs and has_untrusted_trigger:
-            runs_val = m_runs.group(1)
-            if "self-hosted" in runs_val.lower():
-                _add(
-                    findings,
-                    ignores,
-                    "CI007",
-                    "github",
-                    file_path,
-                    line_no,
-                    "Self-hosted runner used in workflow triggered by untrusted pull requests/comments.",
-                    code,
-                )
 
-        m_img = re.match(r"^\s*(?:container|image)\s*:\s*([^\s{#]+)\s*$", code)
-        if m_img:
-            img_val = _unquote(m_img.group(1))
-            if _is_unpinned_image(img_val):
-                _add(
-                    findings,
-                    ignores,
+def _extract_tainted_with_inputs(
+    with_map: Optional[MappingNode],
+    caller_tainted_env: Dict[str, str],
+    caller_tainted_inputs: Dict[str, str],
+) -> Dict[str, str]:
+    if with_map is None:
+        return {}
+    raw_with = _extract_env_dict(with_map)
+    return classify_env_taint(raw_with, inherited=None, tainted_inputs=caller_tainted_inputs) | {
+        k: caller_tainted_env[m]
+        for k, v in raw_with.items()
+        for expr in extract_expressions(v)
+        for m in re.findall(r"\benv\.([A-Za-z_][A-Za-z0-9_]*)\b", expr)
+        if m in caller_tainted_env
+    }
+
+
+def _resolve_local_composite_action(
+    uses_val: str,
+    with_map: Optional[MappingNode],
+    caller_tainted_env: Dict[str, str],
+    caller_tainted_inputs: Dict[str, str],
+    triggers: Set[str],
+    has_write_perms: bool,
+    repo_root: Path,
+    visited: Set[Path],
+    findings: List[Finding],
+    seen_keys: Set[Tuple[str, str, int, str]],
+) -> None:
+    try:
+        action_dir = (repo_root / uses_val).resolve()
+        action_dir.relative_to(repo_root.resolve())
+    except (OSError, ValueError):
+        return
+    action_file: Optional[Path] = None
+    if action_dir.is_file():
+        action_file = action_dir
+    else:
+        for cand in ("action.yml", "action.yaml"):
+            cf = action_dir / cand
+            if cf.is_file():
+                action_file = cf
+                break
+    if action_file is None or action_file in visited:
+        return
+    visited.add(action_file)
+    try:
+        content = action_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    lines = content.splitlines()
+    ignores = _parse_inline_ignores(lines)
+    root = parse_yaml(content)
+    if not isinstance(root, MappingNode):
+        return
+    runs = root.get("runs")
+    if not isinstance(runs, MappingNode):
+        return
+    using = runs.get("using")
+    if not (isinstance(using, ScalarNode) and using.as_str().strip().lower() == "composite"):
+        return
+    steps_node = runs.get("steps")
+    if not isinstance(steps_node, SequenceNode):
+        return
+
+    child_tainted_inputs = _extract_tainted_with_inputs(with_map, caller_tainted_env, caller_tainted_inputs)
+    cmd_blocks: List[Tuple[int, str]] = []
+    _audit_github_steps(
+        steps_node,
+        triggers,
+        has_write_perms,
+        caller_tainted_env,
+        child_tainted_inputs,
+        lines,
+        ignores,
+        str(action_file),
+        findings,
+        seen_keys,
+        cmd_blocks,
+        repo_root,
+        visited,
+    )
+    _check_common(lines, ignores, "github", str(action_file), findings, cmd_blocks, seen_keys)
+
+
+def _audit_github(
+    content: str,
+    lines: Sequence[str],
+    ignores: Dict[int, Set[str]],
+    file_path: str,
+    findings: List[Finding],
+    seen_keys: Set[Tuple[str, str, int, str]],
+    repo_root: Optional[Path] = None,
+    visited: Optional[Set[Path]] = None,
+    caller_ctx: Optional[_CallerContext] = None,
+) -> None:
+    if visited is None:
+        visited = set()
+    if file_path and not file_path.startswith("<"):
+        try:
+            visited.add(Path(file_path).resolve())
+        except OSError:
+            pass
+    if repo_root is None:
+        repo_root = _find_repo_root(file_path)
+
+    root = parse_yaml(content)
+    if not isinstance(root, MappingNode):
+        return
+
+    def add(rule_id: str, line_no: int, message: str, evidence: str = "") -> None:
+        _add(findings, ignores, lines, rule_id, "github", file_path, line_no, message, evidence, seen_keys)
+
+    triggers = _extract_gha_triggers_ast(root)
+    if caller_ctx is not None:
+        triggers |= caller_ctx.triggers
+
+    # Top-level permissions
+    perm_node = root.get("permissions")
+    wf_has_write = caller_ctx.has_write_perms if caller_ctx is not None else False
+    if perm_node is None:
+        if caller_ctx is None:
+            add(
+                "CI005",
+                1,
+                "Workflow does not declare a top-level permissions: block, inheriting repository default token permissions.",
+                lines[0].strip() if lines else "",
+            )
+    else:
+        wf_has_write = _audit_permissions_node(perm_node, root.key_line("permissions"), triggers, add) or wf_has_write
+
+    tainted_inputs = caller_ctx.tainted_inputs if caller_ctx is not None else {}
+    wf_env = _extract_env_dict(root.get("env"))
+    wf_tainted_env = classify_env_taint(wf_env, inherited=None, tainted_inputs=tainted_inputs)
+
+    cmd_blocks: List[Tuple[int, str]] = []
+
+    # Check CI025 (ARTEX toJSON(secrets) or /app/data/tasks/) across all workflow lines
+    for idx, raw in enumerate(lines):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if ARTEX_TOJSON_SECRETS_RE.search(stripped):
+            add(
+                "CI025",
+                idx + 1,
+                "Bulk serialization of all secrets via toJSON(secrets) detected.",
+                stripped,
+            )
+        elif ARTEX_TASK_PATH_RE.search(stripped):
+            add(
+                "CI025",
+                idx + 1,
+                "Suspicious /app/data/tasks/ exfiltration path detected.",
+                stripped,
+            )
+
+    jobs_node = root.get("jobs")
+    if isinstance(jobs_node, MappingNode):
+        for job_key, job_val in jobs_node.pairs:
+            if not isinstance(job_val, MappingNode):
+                continue
+
+            job_has_write = wf_has_write
+            jperm = job_val.get("permissions")
+            if jperm is not None:
+                job_has_write = _audit_permissions_node(jperm, job_val.key_line("permissions"), triggers, add) or job_has_write
+
+            job_env = _extract_env_dict(job_val.get("env"))
+            job_tainted_env = classify_env_taint(job_env, inherited=wf_tainted_env, tainted_inputs=tainted_inputs)
+
+            # Reusable workflow call at job level: uses:
+            juses = job_val.get("uses")
+            if isinstance(juses, ScalarNode):
+                uval = juses.as_str().strip()
+                if uval.startswith("./"):
+                    if repo_root is not None:
+                        try:
+                            target_wf = (repo_root / uval).resolve()
+                            target_wf.relative_to(repo_root.resolve())
+                        except (OSError, ValueError):
+                            target_wf = None
+                        if target_wf is not None and target_wf.is_file() and target_wf not in visited:
+                            sec_node = job_val.get("secrets")
+                            inherit_sec = isinstance(sec_node, ScalarNode) and sec_node.as_str().strip().lower() == "inherit"
+                            jwith = job_val.get("with")
+                            child_inputs = _extract_tainted_with_inputs(
+                                jwith if isinstance(jwith, MappingNode) else None,
+                                job_tainted_env,
+                                tainted_inputs,
+                            )
+                            try:
+                                child_content = target_wf.read_text(encoding="utf-8", errors="replace")
+                                child_lines = child_content.splitlines()
+                                child_ignores = _parse_inline_ignores(child_lines)
+                                _audit_github(
+                                    child_content,
+                                    child_lines,
+                                    child_ignores,
+                                    str(target_wf),
+                                    findings,
+                                    seen_keys,
+                                    repo_root=repo_root,
+                                    visited=visited,
+                                    caller_ctx=_CallerContext(
+                                        triggers=set(triggers),
+                                        has_write_perms=job_has_write,
+                                        inherit_secrets=inherit_sec,
+                                        tainted_inputs=child_inputs,
+                                        caller_file=file_path,
+                                    ),
+                                )
+                            except OSError:
+                                pass
+                elif "@" in uval:
+                    wf_name, wf_ref = uval.rsplit("@", 1)
+                    if not SHA40_RE.match(wf_ref):
+                        add(
+                            "CI001",
+                            juses.line,
+                            f"Reusable workflow '{wf_name}' is pinned to mutable ref '@{wf_ref}' instead of a 40-char commit SHA.",
+                            f"uses: {uval}",
+                        )
+
+            # runs-on checks (CI007, CI026)
+            for rline, rlabel in _extract_runs_on_labels(job_val.get("runs-on")):
+                if rlabel.lower() == "self-hosted" and (triggers & UNTRUSTED_TRIGGERS):
+                    add(
+                        "CI007",
+                        rline,
+                        "Self-hosted runner exposed to untrusted pull_request / pull_request_target / issue_comment trigger.",
+                        f"runs-on: {rlabel}",
+                    )
+                if DISPOSABLE_GRW_RUNNER_RE.match(rlabel):
+                    add(
+                        "CI026",
+                        rline,
+                        f"Suspicious disposable self-hosted runner label '{rlabel}' (grw<digits> pattern).",
+                        f"runs-on: {rlabel}",
+                    )
+
+            # container & services (CI015)
+            cnode = job_val.get("container")
+            if isinstance(cnode, ScalarNode) and _is_unpinned_image(cnode.as_str()):
+                add(
                     "CI015",
-                    "github",
+                    cnode.line,
+                    f"Job container image '{cnode.as_str()}' uses :latest or omits a pinned version tag/digest.",
+                    f"container: {cnode.as_str()}",
+                )
+            elif isinstance(cnode, MappingNode):
+                cimg = cnode.get("image")
+                if isinstance(cimg, ScalarNode) and _is_unpinned_image(cimg.as_str()):
+                    add(
+                        "CI015",
+                        cimg.line,
+                        f"Job container image '{cimg.as_str()}' uses :latest or omits a pinned version tag/digest.",
+                        f"image: {cimg.as_str()}",
+                    )
+            snode = job_val.get("services")
+            if isinstance(snode, MappingNode):
+                for _, sval in snode.pairs:
+                    if isinstance(sval, MappingNode):
+                        simg = sval.get("image")
+                        if isinstance(simg, ScalarNode) and _is_unpinned_image(simg.as_str()):
+                            add(
+                                "CI015",
+                                simg.line,
+                                f"Service container image '{simg.as_str()}' uses :latest or omits a pinned version tag/digest.",
+                                f"image: {simg.as_str()}",
+                            )
+
+            # Steps
+            steps_node = job_val.get("steps")
+            if isinstance(steps_node, SequenceNode):
+                _audit_github_steps(
+                    steps_node,
+                    triggers,
+                    job_has_write,
+                    job_tainted_env,
+                    tainted_inputs,
+                    lines,
+                    ignores,
                     file_path,
-                    line_no,
-                    f"Container image '{img_val}' uses :latest or has no pinned version tag/digest.",
-                    code,
+                    findings,
+                    seen_keys,
+                    cmd_blocks,
+                    repo_root,
+                    visited,
                 )
 
-    if "workflow_run" in triggers and has_download_artifact and cmd_blocks:
-        _add(
-            findings,
-            ignores,
-            "CI010",
-            "github",
-            file_path,
-            download_artifact_line,
-            "workflow_run downloads untrusted artifacts in a workflow that also executes shell run: commands.",
-            lines[download_artifact_line - 1],
-        )
-    elif "workflow_run" in triggers:
-        for line_no, cmd in cmd_blocks:
-            if "gh run download" in cmd:
-                _add(
-                    findings,
-                    ignores,
-                    "CI010",
-                    "github",
-                    file_path,
-                    line_no,
-                    "workflow_run downloads untrusted artifacts via 'gh run download' inside a shell script.",
-                    cmd,
-                )
+    _check_common(lines, ignores, "github", file_path, findings, cmd_blocks, seen_keys)
 
 
 def _audit_gitlab(
+    content: str,
     lines: Sequence[str],
     ignores: Dict[int, Set[str]],
     file_path: str,
     findings: List[Finding],
+    seen_keys: Set[Tuple[str, str, int, str]],
 ) -> None:
-    cmd_blocks = _extract_command_blocks(lines, ("script", "before_script", "after_script"))
-    _check_common(lines, ignores, "gitlab", file_path, findings, cmd_blocks)
+    root = parse_yaml(content)
+    if not isinstance(root, MappingNode):
+        return
 
-    RESERVED = {
-        "stages",
-        "variables",
-        "default",
-        "workflow",
-        "include",
-        "image",
-        "services",
-        "before_script",
-        "after_script",
-        "cache",
-        "spec",
-    }
+    def add(rule_id: str, line_no: int, message: str, evidence: str = "") -> None:
+        _add(findings, ignores, lines, rule_id, "gitlab", file_path, line_no, message, evidence, seen_keys)
 
-    current_job: Optional[str] = None
-    job_start_line = 1
-    job_has_rules_or_only = False
+    cmd_blocks: List[Tuple[int, str]] = []
 
-    def _flush_job() -> None:
-        if current_job and not current_job.startswith(".") and DEPLOY_JOB_NAME_RE.search(current_job):
-            if not job_has_rules_or_only:
-                _add(
-                    findings,
-                    ignores,
-                    "CI020",
-                    "gitlab",
-                    file_path,
-                    job_start_line,
-                    f"Deploy/release job '{current_job}' has no rules:/only: branch protection.",
-                    lines[job_start_line - 1],
-                )
+    def _check_img(node: Optional[YamlNode]) -> None:
+        if isinstance(node, ScalarNode):
+            val = node.as_str().strip()
+            if _is_unpinned_image(val):
+                add("CI015", node.line, f"GitLab CI image '{val}' uses :latest or omits a pinned version tag/digest.", f"image: {val}")
+        elif isinstance(node, MappingNode):
+            n = node.get("name")
+            if isinstance(n, ScalarNode) and _is_unpinned_image(n.as_str().strip()):
+                add("CI015", n.line, f"GitLab CI image '{n.as_str().strip()}' uses :latest or omits a pinned version tag/digest.", f"name: {n.as_str().strip()}")
 
-    in_include = False
-    in_artifacts_paths = False
-    artifacts_indent = 0
+    def _check_services(node: Optional[YamlNode]) -> None:
+        if not isinstance(node, SequenceNode):
+            return
+        for item in node.items:
+            val = ""
+            ln = item.line
+            if isinstance(item, ScalarNode):
+                val = item.as_str().strip()
+            elif isinstance(item, MappingNode):
+                n = item.get("name")
+                if isinstance(n, ScalarNode):
+                    val = n.as_str().strip()
+                    ln = n.line
+            if "docker:" in val.lower() and "dind" in val.lower():
+                add("CI016", ln, f"Privileged Docker-in-Docker service '{val}' configured in GitLab CI.", f"- {val}")
 
-    for idx, raw in enumerate(lines):
-        line_no = idx + 1
-        code = _strip_inline_comment(raw)
-        if not code:
+    def _check_vars(node: Optional[YamlNode]) -> None:
+        if not isinstance(node, MappingNode):
+            return
+        for k_node, v_node in node.pairs:
+            k = k_node.as_str().strip()
+            v = v_node.as_str().strip() if isinstance(v_node, ScalarNode) else ""
+            if k == "DOCKER_TLS_CERTDIR" and v == "":
+                add("CI016", k_node.line, "DOCKER_TLS_CERTDIR is empty, disabling TLS on Docker-in-Docker daemon.", 'DOCKER_TLS_CERTDIR: ""')
+
+    # Global image, services, variables, include
+    _check_img(root.get("image"))
+    _check_services(root.get("services"))
+    _check_vars(root.get("variables"))
+
+    inc = root.get("include")
+    inc_items: List[YamlNode] = []
+    if isinstance(inc, SequenceNode):
+        inc_items = inc.items
+    elif inc is not None:
+        inc_items = [inc]
+    for item in inc_items:
+        if isinstance(item, ScalarNode):
+            val = item.as_str().strip()
+            if val.startswith("http://") or (val.startswith("https://") and any(f"/{b}/" in val.lower() for b in GITLAB_MUTABLE_REFS)):
+                add("CI019", item.line, f"Unpinned or insecure remote include '{val}' in GitLab CI.", val)
+        elif isinstance(item, MappingNode):
+            rem = item.get("remote")
+            if isinstance(rem, ScalarNode):
+                rval = rem.as_str().strip()
+                if rval.startswith("http://") or any(f"/{b}/" in rval.lower() for b in GITLAB_MUTABLE_REFS):
+                    add("CI019", rem.line, f"Unpinned or insecure remote include '{rval}' in GitLab CI.", f"remote: {rval}")
+            if item.contains("project"):
+                ref_node = item.get("ref")
+                if not isinstance(ref_node, ScalarNode):
+                    add("CI019", item.line, "GitLab CI project include omits a pinned commit SHA ref.", "include: project without ref")
+                else:
+                    rval = ref_node.as_str().strip()
+                    if rval.lower() in GITLAB_MUTABLE_REFS or not SHA40_RE.match(rval):
+                        if not re.match(r"^v?\d+\.\d+\.\d+$", rval):
+                            add("CI019", ref_node.line, f"GitLab CI project include uses mutable ref '{rval}' instead of a commit SHA or exact tag.", f"ref: {rval}")
+
+    # Jobs
+    reserved = {"stages", "image", "services", "variables", "include", "default", "workflow", "cache", "before_script", "after_script"}
+    for k_node, v_node in root.pairs:
+        job_name = k_node.as_str()
+        if job_name.startswith(".") or job_name in reserved or not isinstance(v_node, MappingNode):
             continue
-        ind = _indent_of(raw)
 
-        if ind == 0 and ":" in code and not code.startswith("-"):
-            _flush_job()
-            key = _unquote(code.split(":", 1)[0].strip())
-            in_include = key == "include"
-            in_artifacts_paths = False
-            if key not in RESERVED:
-                current_job = key
-                job_start_line = line_no
-                job_has_rules_or_only = False
-            else:
-                current_job = None
+        _check_img(v_node.get("image"))
+        _check_services(v_node.get("services"))
+        _check_vars(v_node.get("variables"))
 
-        if re.search(r"docker\s*:\s*[^\s'\"]*dind", code, re.IGNORECASE) or "--privileged" in code:
-            _add(
-                findings,
-                ignores,
-                "CI016",
-                "gitlab",
-                file_path,
-                line_no,
-                "Privileged Docker-in-Docker (docker:dind or --privileged) detected in GitLab CI.",
-                code,
-            )
-        if re.search(r"DOCKER_TLS_CERTDIR\s*:\s*(?:['\"]\s*['\"])\s*$", code):
-            _add(
-                findings,
-                ignores,
-                "CI016",
-                "gitlab",
-                file_path,
-                line_no,
-                "DOCKER_TLS_CERTDIR is set to empty string, disabling TLS for Docker-in-Docker.",
-                code,
-            )
+        stage_node = v_node.get("stage")
+        stage_val = stage_node.as_str() if isinstance(stage_node, ScalarNode) else ""
+        is_security_job = bool(GITLAB_SECURITY_JOB_RE.search(job_name) or GITLAB_SECURITY_JOB_RE.search(stage_val))
+        if is_security_job:
+            af = v_node.get("allow_failure")
+            if isinstance(af, ScalarNode) and af.as_bool() is True:
+                add("CI017", af.line, f"Security/compliance job '{job_name}' sets allow_failure: true, allowing failures to be bypassed.", "allow_failure: true")
 
-        m_img = re.match(r"^\s*(?:-\s+)?(?:image|name)\s*:\s*([^\s{#]+)\s*$", code)
-        if m_img:
-            img_val = _unquote(m_img.group(1))
-            if "dind" not in img_val.lower() and _is_unpinned_image(img_val):
-                _add(
-                    findings,
-                    ignores,
-                    "CI015",
-                    "gitlab",
-                    file_path,
-                    line_no,
-                    f"Container image '{img_val}' uses :latest or has no pinned version tag/digest.",
-                    code,
-                )
+        is_deploy_job = bool(GITLAB_DEPLOY_JOB_RE.search(job_name) or GITLAB_DEPLOY_JOB_RE.search(stage_val))
+        if is_deploy_job and not (v_node.contains("rules") or v_node.contains("only") or v_node.contains("except")):
+            add("CI020", k_node.line, f"Deploy/release job '{job_name}' lacks rules:/only: branch or tag protection.", f"{job_name}:")
 
-        if current_job and SECURITY_JOB_NAME_RE.search(current_job):
-            if re.match(r"^\s+allow_failure\s*:\s*true\s*$", code, re.IGNORECASE):
-                _add(
-                    findings,
-                    ignores,
-                    "CI017",
-                    "gitlab",
-                    file_path,
-                    line_no,
-                    f"Security job '{current_job}' sets allow_failure: true.",
-                    code,
-                )
+        art = v_node.get("artifacts")
+        if isinstance(art, MappingNode):
+            paths_node = art.get("paths")
+            if isinstance(paths_node, SequenceNode):
+                for pitem in paths_node.items:
+                    if isinstance(pitem, ScalarNode):
+                        pval = pitem.as_str().strip()
+                        if GITLAB_SENSITIVE_ARTIFACT_RE.search(pval):
+                            add("CI020", pitem.line, f"Job '{job_name}' publishes overly broad or sensitive artifact path '{pval}'.", f"- {pval}")
 
-        if current_job and re.match(r"^\s+(?:rules|only)\s*:", code):
-            job_has_rules_or_only = True
+        for skey in ("before_script", "script", "after_script"):
+            snode = v_node.get(skey)
+            script_scalars: List[ScalarNode] = []
+            if isinstance(snode, ScalarNode):
+                script_scalars = [snode]
+            elif isinstance(snode, SequenceNode):
+                script_scalars = [x for x in snode.items if isinstance(x, ScalarNode)]
+            for sc in script_scalars:
+                for ln_no, ln_text in sc.iter_lines():
+                    cmd_blocks.append((ln_no, ln_text))
+                    stripped = ln_text.strip()
+                    if stripped and not stripped.startswith("#") and GITLAB_SECRET_ECHO_RE.search(stripped):
+                        add("CI018", ln_no, "Sensitive GitLab CI variable potentially echoed to job logs.", stripped)
 
-        if in_include:
-            m_rem = re.match(r"^\s*(?:-\s+)?remote\s*:\s*(.+)$", code)
-            if m_rem:
-                url = _unquote(m_rem.group(1).strip())
-                if url.startswith("http://") or any(
-                    seg in url for seg in ("/main/", "/master/", "/HEAD/", "/-/raw/main/", "/-/raw/master/")
-                ):
-                    _add(
-                        findings,
-                        ignores,
-                        "CI019",
-                        "gitlab",
-                        file_path,
-                        line_no,
-                        f"GitLab CI remote include '{url}' uses insecure HTTP or a mutable branch ref.",
-                        code,
-                    )
-            m_ref = re.match(r"^\s*(?:-\s+)?ref\s*:\s*(.+)$", code)
-            if m_ref:
-                ref_val = _unquote(m_ref.group(1).strip())
-                if ref_val.lower() in ("main", "master", "head", "develop", "dev"):
-                    _add(
-                        findings,
-                        ignores,
-                        "CI019",
-                        "gitlab",
-                        file_path,
-                        line_no,
-                        f"GitLab CI include uses mutable branch ref '{ref_val}' instead of a commit SHA or release tag.",
-                        code,
-                    )
-
-        if re.match(r"^\s+paths\s*:\s*$", code):
-            in_artifacts_paths = True
-            artifacts_indent = ind
-        elif in_artifacts_paths:
-            if ind <= artifacts_indent:
-                in_artifacts_paths = False
-            else:
-                m_p = re.match(r"^\s*-\s*(.+)$", code)
-                if m_p:
-                    pval = _unquote(m_p.group(1).strip())
-                    if pval in (".", "*", "./", "**", ".env", ".env*"):
-                        _add(
-                            findings,
-                            ignores,
-                            "CI020",
-                            "gitlab",
-                            file_path,
-                            line_no,
-                            f"Overly broad or sensitive artifact path '{pval}' exported.",
-                            code,
-                        )
-
-    _flush_job()
-
-    for line_no, cmd in cmd_blocks:
-        if cmd.lstrip().startswith("#"):
-            continue
-        if GITLAB_SECRET_PRINT_RE.search(cmd):
-            _add(
-                findings,
-                ignores,
-                "CI018",
-                "gitlab",
-                file_path,
-                line_no,
-                "Sensitive GitLab CI credential variable echoed in script.",
-                cmd,
-            )
+    _check_common(lines, ignores, "gitlab", file_path, findings, cmd_blocks, seen_keys)
 
 
 def _audit_circleci(
+    content: str,
     lines: Sequence[str],
     ignores: Dict[int, Set[str]],
     file_path: str,
     findings: List[Finding],
+    seen_keys: Set[Tuple[str, str, int, str]],
 ) -> None:
-    cmd_blocks = _extract_command_blocks(lines, ("command",))
-    _check_common(lines, ignores, "circleci", file_path, findings, cmd_blocks)
+    root = parse_yaml(content)
+    if not isinstance(root, MappingNode):
+        return
 
-    in_orbs = False
-    in_workflows = False
-    n = len(lines)
+    def add(rule_id: str, line_no: int, message: str, evidence: str = "") -> None:
+        _add(findings, ignores, lines, rule_id, "circleci", file_path, line_no, message, evidence, seen_keys)
 
-    for idx, raw in enumerate(lines):
-        line_no = idx + 1
-        code = _strip_inline_comment(raw)
-        if not code:
+    cmd_blocks: List[Tuple[int, str]] = []
+
+    # Orbs (CI021)
+    orbs = root.get("orbs")
+    if isinstance(orbs, MappingNode):
+        for _, v_node in orbs.pairs:
+            if isinstance(v_node, ScalarNode):
+                orb_val = v_node.as_str().strip()
+                if "@" in orb_val:
+                    _, ver = orb_val.rsplit("@", 1)
+                    if not re.match(r"^\d+\.\d+\.\d+$", ver):
+                        add("CI021", v_node.line, f"CircleCI orb '{orb_val}' is not pinned to an exact major.minor.patch version.", orb_val)
+
+    # Executors & Jobs (CI015, CI023)
+    for section in ("executors", "jobs"):
+        sec_node = root.get(section)
+        if not isinstance(sec_node, MappingNode):
             continue
-        ind = _indent_of(raw)
+        for _, jnode in sec_node.pairs:
+            if not isinstance(jnode, MappingNode):
+                continue
+            docker_node = jnode.get("docker")
+            if isinstance(docker_node, SequenceNode):
+                for d in docker_node.items:
+                    if isinstance(d, MappingNode):
+                        img = d.get("image")
+                        if isinstance(img, ScalarNode) and _is_unpinned_image(img.as_str()):
+                            add("CI015", img.line, f"CircleCI Docker image '{img.as_str()}' uses :latest or omits a pinned version tag/digest.", f"image: {img.as_str()}")
+            steps_node = jnode.get("steps")
+            if isinstance(steps_node, SequenceNode):
+                for st in steps_node.items:
+                    if isinstance(st, ScalarNode) and st.as_str().strip() == "add_ssh_keys":
+                        add("CI023", st.line, "CircleCI add_ssh_keys used without explicit fingerprints scoping.", "- add_ssh_keys")
+                    elif isinstance(st, MappingNode):
+                        if st.contains("add_ssh_keys"):
+                            ak = st.get("add_ssh_keys")
+                            if not (isinstance(ak, MappingNode) and ak.contains("fingerprints")):
+                                add("CI023", st.key_line("add_ssh_keys"), "CircleCI add_ssh_keys used without explicit fingerprints scoping.", "add_ssh_keys")
+                        rnode = st.get("run")
+                        if isinstance(rnode, ScalarNode):
+                            cmd_blocks.extend(rnode.iter_lines())
+                        elif isinstance(rnode, MappingNode):
+                            cnode = rnode.get("command")
+                            if isinstance(cnode, ScalarNode):
+                                cmd_blocks.extend(cnode.iter_lines())
 
-        if ind == 0 and ":" in code:
-            top_key = _unquote(code.split(":", 1)[0].strip())
-            in_orbs = top_key == "orbs"
-            in_workflows = top_key == "workflows"
-            continue
-
-        if in_orbs and ind >= 2 and ":" in code:
-            orb_val = _unquote(code.split(":", 1)[1].strip())
-            if "@" in orb_val:
-                _, ver = orb_val.rsplit("@", 1)
-                if not re.match(r"^\d+\.\d+\.\d+$", ver):
-                    _add(
-                        findings,
-                        ignores,
-                        "CI021",
-                        "circleci",
-                        file_path,
-                        line_no,
-                        f"CircleCI orb '{orb_val}' is not pinned to an exact major.minor.patch version.",
-                        code,
-                    )
-
-        m_img = re.match(r"^\s*(?:-\s+)?image\s*:\s*([^\s{#]+)\s*$", code)
-        if m_img:
-            img_val = _unquote(m_img.group(1))
-            if _is_unpinned_image(img_val):
-                _add(
-                    findings,
-                    ignores,
-                    "CI015",
-                    "circleci",
-                    file_path,
-                    line_no,
-                    f"CircleCI Docker image '{img_val}' uses :latest or omits a pinned version tag/digest.",
-                    code,
-                )
-
-        if in_workflows and re.match(r"^\s+context\s*:", code):
-            ctx_indent = ind
-            has_filter = False
-            j = idx - 1
-            while j >= 0:
-                ln = lines[j]
-                if not ln.strip() or ln.lstrip().startswith("#"):
-                    j -= 1
+    # Workflows (CI022)
+    wfs = root.get("workflows")
+    if isinstance(wfs, MappingNode):
+        for wf_k, wf_v in wfs.pairs:
+            if wf_k.as_str() == "version" or not isinstance(wf_v, MappingNode):
+                continue
+            wjobs = wf_v.get("jobs")
+            if not isinstance(wjobs, SequenceNode):
+                continue
+            for wj in wjobs.items:
+                if not isinstance(wj, MappingNode):
                     continue
-                j_ind = _indent_of(ln)
-                if j_ind < ctx_indent:
-                    break
-                if j_ind == ctx_indent and re.match(r"^\s+filters\s*:", _strip_inline_comment(ln)):
-                    has_filter = True
-                    break
-                j -= 1
-            if not has_filter:
-                j = idx + 1
-                while j < n:
-                    ln = lines[j]
-                    if not ln.strip() or ln.lstrip().startswith("#"):
-                        j += 1
-                        continue
-                    j_ind = _indent_of(ln)
-                    if j_ind < ctx_indent:
-                        break
-                    if j_ind == ctx_indent and re.match(r"^\s+filters\s*:", _strip_inline_comment(ln)):
-                        has_filter = True
-                        break
-                    j += 1
-            if not has_filter:
-                _add(
-                    findings,
-                    ignores,
-                    "CI022",
-                    "circleci",
-                    file_path,
-                    line_no,
-                    "CircleCI workflow job attaches a secret context without branch/tag filters.",
-                    code,
-                )
-
-        if re.match(r"^\s*-\s*add_ssh_keys\s*$", code):
-            _add(
-                findings,
-                ignores,
-                "CI023",
-                "circleci",
-                file_path,
-                line_no,
-                "CircleCI add_ssh_keys used without explicit fingerprints scoping.",
-                code,
-            )
+                for _, jcfg in wj.pairs:
+                    if isinstance(jcfg, MappingNode) and jcfg.contains("context") and not jcfg.contains("filters"):
+                        add("CI022", jcfg.key_line("context"), "CircleCI workflow job attaches a secret context without branch/tag filters.", "context without filters")
 
     for line_no, cmd in cmd_blocks:
-        if cmd.lstrip().startswith("#"):
-            continue
-        if CIRCLECI_UNSAFE_EVAL_RE.search(cmd):
-            _add(
-                findings,
-                ignores,
-                "CI023",
-                "circleci",
-                file_path,
-                line_no,
-                "Untrusted CircleCI variable passed to eval or subshell (-c).",
-                cmd,
-            )
+        stripped = cmd.strip()
+        if stripped and not stripped.startswith("#") and CIRCLECI_UNSAFE_EVAL_RE.search(stripped):
+            add("CI023", line_no, "Untrusted CircleCI variable passed to eval or subshell (-c).", stripped)
+
+    _check_common(lines, ignores, "circleci", file_path, findings, cmd_blocks, seen_keys)
 
 
 def audit_content(
@@ -1076,6 +1079,7 @@ def audit_content(
     file_path: str = "<stdin>",
     platform: str = "auto",
     ignore_rules: Optional[Set[str]] = None,
+    repo_root: Optional[Path] = None,
 ) -> Tuple[Optional[str], List[Finding]]:
     detected = detect_platform(file_path, content, forced=platform)
     if detected is None:
@@ -1083,12 +1087,32 @@ def audit_content(
     lines = content.splitlines()
     ignores = _parse_inline_ignores(lines)
     findings: List[Finding] = []
+    seen_keys: Set[Tuple[str, str, int, str]] = set()
+
     if detected == "github":
-        _audit_github(lines, ignores, file_path, findings)
+        _audit_github(content, lines, ignores, file_path, findings, seen_keys, repo_root=repo_root)
     elif detected == "gitlab":
-        _audit_gitlab(lines, ignores, file_path, findings)
+        _audit_gitlab(content, lines, ignores, file_path, findings, seen_keys)
     elif detected == "circleci":
-        _audit_circleci(lines, ignores, file_path, findings)
+        _audit_circleci(content, lines, ignores, file_path, findings, seen_keys)
+    elif detected == "azure":
+        root = parse_yaml(content)
+        audit_azure(
+            root,
+            lines,
+            lambda rid, plat, ln, msg, ev: _add(findings, ignores, lines, rid, plat, file_path, ln, msg, ev, seen_keys),
+            lambda cmds: _check_common(lines, ignores, "azure", file_path, findings, cmds, seen_keys),
+            _is_unpinned_image,
+        )
+    elif detected == "bitbucket":
+        root = parse_yaml(content)
+        audit_bitbucket(
+            root,
+            lines,
+            lambda rid, plat, ln, msg, ev: _add(findings, ignores, lines, rid, plat, file_path, ln, msg, ev, seen_keys),
+            lambda cmds: _check_common(lines, ignores, "bitbucket", file_path, findings, cmds, seen_keys),
+            _is_unpinned_image,
+        )
 
     if ignore_rules:
         upper = {r.upper() for r in ignore_rules}
@@ -1120,6 +1144,10 @@ def discover_workflow_files(paths: Sequence[str], platform: str = "auto") -> Lis
                     rp = fp.resolve()
                     if rp in seen:
                         continue
+                    # Skip composite action files during top-level walk (resolved via caller workflows)
+                    norm_fp = str(fp).replace("\\", "/").lower()
+                    if "/.github/actions/" in norm_fp:
+                        continue
                     try:
                         txt = fp.read_text(encoding="utf-8", errors="replace")
                     except OSError:
@@ -1150,8 +1178,15 @@ def audit_paths(
     platform: str = "auto",
     baseline_path: Optional[str] = None,
     ignore_rules: Optional[Set[str]] = None,
+    changed_since: Optional[str] = None,
 ) -> Dict[str, Any]:
     files = discover_workflow_files(paths, platform=platform)
+    if changed_since:
+        first_p = Path(paths[0]).resolve() if paths else Path(".").resolve()
+        cwd = str(first_p.parent if first_p.is_file() else first_p)
+        changed_set = get_changed_files_since(changed_since, cwd=cwd)
+        files = [fp for fp in files if fp.resolve() in changed_set]
+
     baseline_fps = load_baseline(baseline_path) if baseline_path else set()
     all_findings: List[Finding] = []
     suppressed_baseline = 0

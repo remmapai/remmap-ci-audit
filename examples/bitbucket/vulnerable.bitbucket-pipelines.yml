@@ -1,0 +1,17 @@
+image:
+  name: python:latest
+  run-as-user: 0
+pipelines:
+  pull-requests:
+    '**':
+      - step:
+          name: Risky PR deploy
+          deployment: production
+          oidc: true
+          script:
+            - echo "$AWS_SECRET_ACCESS_KEY"
+            - eval "echo $BITBUCKET_BRANCH"
+            - docker run --privileged alpine:3.20 true
+            - pipe: atlassian/aws-s3-deploy:latest
+          artifacts:
+            - .env

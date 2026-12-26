@@ -1,0 +1,21 @@
+image:
+  name: python:3.12.8-slim
+  run-as-user: 1000
+pipelines:
+  default:
+    - step:
+        name: Test
+        script:
+          - python -m unittest discover -s tests
+        artifacts:
+          - dist/**
+  branches:
+    main:
+      - step:
+          name: Deploy
+          deployment: production
+          oidc: true
+          script:
+            - pipe: atlassian/aws-s3-deploy:1.5.0
+              variables:
+                S3_BUCKET: my-bucket

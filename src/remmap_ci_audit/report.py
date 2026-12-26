@@ -118,22 +118,23 @@ def format_sarif(result: Dict[str, Any]) -> str:
 
     sarif_results = []
     for f in findings:
-        sarif_results.append(
-            {
-                "ruleId": f.rule_id,
-                "level": SARIF_LEVEL.get(f.severity, "warning"),
-                "message": {"text": f.message},
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": f.file.replace("\\", "/")},
-                            "region": {"startLine": max(1, f.line)},
-                        }
+        item: Dict[str, Any] = {
+            "ruleId": f.rule_id,
+            "level": SARIF_LEVEL.get(f.severity, "warning"),
+            "message": {"text": f.message},
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": f.file.replace("\\", "/")},
+                        "region": {"startLine": max(1, f.line)},
                     }
-                ],
-                "partialFingerprints": {"primaryLocationLineHash": f.fingerprint()},
-            }
-        )
+                }
+            ],
+            "partialFingerprints": {"primaryLocationLineHash": f.fingerprint()},
+        }
+        if f.fix is not None:
+            item["fixes"] = [f.fix.to_sarif()]
+        sarif_results.append(item)
 
     doc = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",

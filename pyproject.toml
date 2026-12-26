@@ -4,17 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "remmap-ci-audit"
-version = "0.2.0"
-description = "Zero-dependency offline security auditor for GitHub Actions, GitLab CI, and CircleCI workflows with SARIF, GitHub Action, and MCP server."
+version = "0.3.0"
+description = "Zero-dependency offline security auditor for GitHub Actions, GitLab CI, CircleCI, Azure Pipelines, and Bitbucket Pipelines with stdlib YAML AST parser, taint tracking, auto-fix diffs, SARIF, GitHub Action, and MCP server."
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [{ name = "RemMap", email = "contact@remmap.com" }]
 keywords = [
   "ci-security",
   "github-actions",
   "gitlab-ci",
   "circleci",
+  "azure-pipelines",
+  "bitbucket-pipelines",
   "supply-chain",
   "devsecops",
   "sarif",
@@ -27,7 +29,6 @@ classifiers = [
   "Intended Audience :: Information Technology",
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",

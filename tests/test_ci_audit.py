@@ -30,7 +30,7 @@ def rule_ids(content: str, filename: str = ".github/workflows/ci.yml", platform:
 
 class TestRulesPositiveAndNegative(unittest.TestCase):
     def test_rule_count(self) -> None:
-        self.assertEqual(len(RULES_LIST), 26)
+        self.assertEqual(len(RULES_LIST), 36)
 
     def test_ci001_unpinned_action(self) -> None:
         vuln = "on: push\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
@@ -295,7 +295,7 @@ class TestFeaturesAndIntegrations(unittest.TestCase):
         res = audit_paths([str(root)])
         sarif = json.loads(format_sarif(res))
         self.assertEqual(sarif["version"], "2.1.0")
-        self.assertEqual(len(sarif["runs"][0]["tool"]["driver"]["rules"]), 26)
+        self.assertEqual(len(sarif["runs"][0]["tool"]["driver"]["rules"]), 36)
         self.assertGreater(len(sarif["runs"][0]["results"]), 5)
         j = json.loads(format_json(res))
         self.assertEqual(j["tool"], "remmap-ci-audit")
