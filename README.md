@@ -31,7 +31,7 @@ remmap-ci-audit audit . --format sarif --output ci-audit.sarif
 remmap-ci-audit audit . --write-baseline ci-baseline.json --fail-on none
 remmap-ci-audit audit . --baseline ci-baseline.json --fail-on error
 
-# List all 24 rules
+# List all 26 rules
 remmap-ci-audit list-rules
 
 # Run offline stdio MCP server

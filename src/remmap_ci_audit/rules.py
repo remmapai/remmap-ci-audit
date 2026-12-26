@@ -283,6 +283,26 @@ RULES_LIST: List[Rule] = [
         description="CI command disables TLS verification (curl -k/--insecure, wget --no-check-certificate, NODE_TLS_REJECT_UNAUTHORIZED=0, GIT_SSL_NO_VERIFY=true, or strict-ssl false).",
         remediation="Keep TLS certificate verification enabled and configure a trusted CA bundle if communicating with internal PKI.",
     ),
+    Rule(
+        id="CI025",
+        title="Bulk GitHub secrets dump (toJSON(secrets)) or ARTEX task-output exfiltration path",
+        severity="error",
+        platform="github",
+        category="secrets",
+        cwe="CWE-200",
+        description="GitHub Actions workflow serializes all repository/organization secrets via toJSON(secrets) or writes output into /app/data/tasks/ paths associated with ARTEX Agentic Offensive Framework supply-chain attacks.",
+        remediation="Never serialize the entire secrets context with toJSON(secrets); pass only individual required secrets via step env: variables and remove any /app/data/tasks/ exfiltration paths.",
+    ),
+    Rule(
+        id="CI026",
+        title="Suspicious disposable self-hosted GitHub Actions runner label (grw<digits>)",
+        severity="error",
+        platform="github",
+        category="supply-chain",
+        cwe="CWE-829",
+        description="Workflow job targets a self-hosted runner matching the disposable grw<digits> label pattern observed in ARTEX Agentic Offensive Framework supply-chain intrusions.",
+        remediation="Use GitHub-hosted runners (e.g. ubuntu-latest) or explicitly vetted, organization-managed self-hosted runner groups.",
+    ),
 ]
 
 RULES: Dict[str, Rule] = {r.id: r for r in RULES_LIST}

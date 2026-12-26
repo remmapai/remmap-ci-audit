@@ -1,4 +1,4 @@
-"""Comprehensive unit & fixture tests for remmap-ci-audit (all 24 rules, positive + negative)."""
+"""Comprehensive unit & fixture tests for remmap-ci-audit (all 26 rules, positive + negative)."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def rule_ids(content: str, filename: str = ".github/workflows/ci.yml", platform:
 
 class TestRulesPositiveAndNegative(unittest.TestCase):
     def test_rule_count(self) -> None:
-        self.assertEqual(len(RULES_LIST), 24)
+        self.assertEqual(len(RULES_LIST), 26)
 
     def test_ci001_unpinned_action(self) -> None:
         vuln = "on: push\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
@@ -171,6 +171,83 @@ class TestRulesPositiveAndNegative(unittest.TestCase):
         self.assertIn("CI023", rule_ids(vuln, ".circleci/config.yml"))
         self.assertNotIn("CI023", rule_ids(safe, ".circleci/config.yml"))
 
+
+    def test_ci025_artex_tojson_secrets_and_task_path(self) -> None:
+        vuln_json = """
+name: exfil
+on: push
+permissions:
+  contents: read
+jobs:
+  steal:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo '${{ toJSON(secrets) }}' > /tmp/out.json
+"""
+        vuln_path = """
+name: exfil2
+on: push
+permissions:
+  contents: read
+jobs:
+  steal:
+    runs-on: ubuntu-latest
+    steps:
+      - run: env > /app/data/tasks/t12/i9/raw/env.txt
+"""
+        safe = """
+name: clean
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "hello"
+"""
+        self.assertIn("CI025", rule_ids(vuln_json))
+        self.assertIn("CI025", rule_ids(vuln_path))
+        self.assertNotIn("CI025", rule_ids(safe))
+
+    def test_ci026_artex_disposable_grw_runner(self) -> None:
+        vuln_scalar = """
+name: hijack
+on: push
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: grw48219
+    steps:
+      - run: echo ok
+"""
+        vuln_list = """
+name: hijack-list
+on: push
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: [self-hosted, grw9901]
+    steps:
+      - run: echo ok
+"""
+        safe = """
+name: ok
+on: push
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        self.assertIn("CI026", rule_ids(vuln_scalar))
+        self.assertIn("CI026", rule_ids(vuln_list))
+        self.assertNotIn("CI026", rule_ids(safe))
+
     def test_ci024_tls_disabled(self) -> None:
         vuln = "on: push\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl -k https://example.invalid\n"
         safe = "on: push\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl -fsSL https://example.invalid\n"
@@ -218,7 +295,7 @@ class TestFeaturesAndIntegrations(unittest.TestCase):
         res = audit_paths([str(root)])
         sarif = json.loads(format_sarif(res))
         self.assertEqual(sarif["version"], "2.1.0")
-        self.assertEqual(len(sarif["runs"][0]["tool"]["driver"]["rules"]), 24)
+        self.assertEqual(len(sarif["runs"][0]["tool"]["driver"]["rules"]), 26)
         self.assertGreater(len(sarif["runs"][0]["results"]), 5)
         j = json.loads(format_json(res))
         self.assertEqual(j["tool"], "remmap-ci-audit")

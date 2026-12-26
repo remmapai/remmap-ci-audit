@@ -486,6 +486,67 @@ def _audit_github(
                     _add(findings, ignores, "CI006", "github", file_path, first_line, reason, code)
         i += 1
 
+
+    # CI025: ARTEX / bulk secret exfiltration (toJSON(secrets) or /app/data/tasks/)
+    # CI026: Disposable self-hosted runner labels matching grw<digits>
+    artex_tojson_re = re.compile(r"toJSON\s*\(\s*secrets\s*\)", re.IGNORECASE)
+    artex_task_path_re = re.compile(r"/app/data/tasks/", re.IGNORECASE)
+    artex_runner_re = re.compile(
+        r"^\s*runs-on\s*:\s*(?:\[[^\]]*\bgrw\d{2,}\b[^\]]*\]|['\"]?grw\d{2,}['\"]?\s*$)",
+        re.IGNORECASE,
+    )
+    artex_runner_item_re = re.compile(r"^\s*-\s*['\"]?grw\d{2,}['\"]?\s*$", re.IGNORECASE)
+
+    in_runs_on_list = False
+    runs_on_indent = -1
+    for line_no, raw in enumerate(lines, start=1):
+        if raw.lstrip().startswith("#"):
+            continue
+        code = _strip_inline_comment(raw)
+        if not code:
+            continue
+        ind = _indent_of(raw)
+        if in_runs_on_list and ind <= runs_on_indent:
+            in_runs_on_list = False
+
+        if artex_tojson_re.search(code):
+            _add(
+                findings,
+                ignores,
+                "CI025",
+                "github",
+                file_path,
+                line_no,
+                "Bulk secret serialization via toJSON(secrets) detected (high-risk exfiltration / ARTEX AOF pattern).",
+                code,
+            )
+        elif artex_task_path_re.search(code):
+            _add(
+                findings,
+                ignores,
+                "CI025",
+                "github",
+                file_path,
+                line_no,
+                "ARTEX Agentic Offensive Framework task output path (/app/data/tasks/) detected in workflow.",
+                code,
+            )
+
+        if re.match(r"^\s*runs-on\s*:\s*$", code):
+            in_runs_on_list = True
+            runs_on_indent = ind
+        elif artex_runner_re.match(code) or (in_runs_on_list and artex_runner_item_re.match(code)):
+            _add(
+                findings,
+                ignores,
+                "CI026",
+                "github",
+                file_path,
+                line_no,
+                "Suspicious disposable self-hosted runner label (grw<digits>) associated with ARTEX AOF supply-chain attacks.",
+                code,
+            )
+
     if not is_composite_action and not has_top_level_permissions:
         _add(
             findings,
