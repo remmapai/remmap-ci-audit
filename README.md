@@ -1,3 +1,10 @@
+> **Consolidated into flagship [`remmapai/remmap`](https://github.com/remmapai/remmap) (`v0.10.0+`).**
+>
+> All rules and capabilities from `remmap-ci-audit` (CI001-CI036, 36 rules) now live in the unified modular flagship CLI (`pip install remmap` / `uvx remmap`) under `remmap ci <path>` (module: `infra`).
+> This standalone repository is archived for historical reference. Please open issues and pull requests in [`remmapai/remmap`](https://github.com/remmapai/remmap).
+
+---
+
 # remmap-ci-audit
 
 Zero-dependency offline security auditor for **GitHub Actions**, **GitLab CI**, **CircleCI**, **Azure Pipelines**, and **Bitbucket Pipelines** workflows.
